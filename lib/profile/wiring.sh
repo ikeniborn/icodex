@@ -33,7 +33,6 @@ command = f'{shlex.quote(str(interpreter))} "{script}"'
 direct_script = "$CODEX_HOME/hooks/direct-topic.py"
 direct_command = f'{shlex.quote(str(interpreter))} "{direct_script}"'
 title_script = "$CODEX_HOME/hooks/thread-title.py"
-title_command = f'{shlex.quote(str(interpreter))} "{title_script}"'
 
 def is_profile_command(value):
     if not isinstance(value, str):
@@ -110,15 +109,6 @@ for entry in hooks.get("PostToolUse", []):
         replacement = dict(entry)
         replacement["hooks"] = kept_hooks
         entries.append(replacement)
-entries.append({
-    "matcher": r"^(?:mcp__(?:iwiki_remote|iwiki_local|iwiki)__)?wiki_(?:write|update)_page$",
-    "hooks": [{
-        "type": "command",
-        "command": title_command,
-        "timeout": 20,
-        "statusMessage": "Updating task thread title",
-    }],
-})
 hooks["PostToolUse"] = entries
 
 json.dump(config, sys.stdout, indent=2)

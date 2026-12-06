@@ -524,7 +524,7 @@ The task must not report `done` until all these conditions are met:
 Do not add direct hooks that write wiki. MCP operations remain interactive parent actions.
 `task_spool.py` never calls MCP.
 
-## Task Topic and Thread Title
+## Task Topic
 
 **Every task must define one canonical `<topic>` before durable work starts for the
 workflow artifacts the agent can control.**
@@ -535,34 +535,18 @@ workflow artifacts the agent can control.**
   - Superpowers chain topic, for IDD->SDD work;
   - LoEn topic directory, for LoEn loop work;
   - git branch suffix: `dev-<topic>`.
-- Use task-ledger lifecycle writes to trigger the installed `thread-title.py` hook.
 - Write exactly one plain `Lifecycle: <state>` field in `## Current State`.
 - Use `in-progress`, `done`, `blocked`, or `completion-pending` as the state.
-- Expect `<topic>-inprogress` for `in-progress` and `<topic>-done` for `done`.
-- Expect `blocked` and `completion-pending` to retain the previous title.
-- Keep these title suffixes out of canonical topics, task-page slugs, profiles, and branch names.
-- Do not overwrite the lifecycle title with the bare topic.
 - After resolving the canonical topic, announce `Топик: <topic>` in user-visible commentary before task-specific work.
 - Repeat this announcement when starting work on the topic in another session or switching topics.
 - Before starting or resuming task work, create or update `Current State` through `task-ledger` with `Lifecycle: in-progress`.
-- Reading an existing task page does not trigger thread naming.
 - Reuse the lifecycle write within the same active task session; do not repeat it for every prompt.
 - If task storage or binding is unavailable, announce the topic and preserve the existing `completion-pending` recovery rules.
-- Distinguish a persisted thread name from the name displayed by the client.
-- If naming is uncertain, read the persisted thread name before diagnosing a hook failure.
-- If title automation is unavailable, state the topic and continue the task.
-
-The hook observes successful `wiki_write_page` and `wiki_update_page` calls in the configured primary domain.
-Updates must replace `Current State` to trigger renaming.
-Naming is best effort; a client refresh may be required.
-See `docs/thread-topic-lifecycle-title.md` in the icodex repository for runtime and verification details.
-
 - Do not use vague topics such as `fix`, `update`, `work`, `misc`, `phase1`, or `changes`.
 - Prefer topics that describe the task domain and intended outcome, not just the implementation step.
 - If a branch already exists, derive `<topic>` from the branch suffix unless it is vague.
 - If controlled artifacts such as task-page slug, chain/LoEn topic, and branch name
-  disagree, stop and normalize them to one `<topic>` before continuing. Do not
-  treat an inaccessible UI thread title as a blocking artifact.
+  disagree, stop and normalize them to one `<topic>` before continuing.
 
 ## Workflow Route Selection
 

@@ -62,15 +62,7 @@ lifecycle `completion-pending`. Task-tagged wiki pages are the only current task
 index. Legacy repository history is archived at `reference/tasks-legacy-archive`.
 
 Use the canonical kebab-case `<topic>` across the task page, Superpowers chain topic or
-LoEn topic directory, and `dev-<topic>` branch suffix. Thread titles are best-effort only;
-if the Codex surface cannot change or request a UI title, the agent records the
-chosen topic in the conversation and continues.
-
-After a successful task-ledger write, icodex sets the current thread title to
-`<topic>-inprogress` for lifecycle `in-progress` and `<topic>-done` for `done`.
-Reopening a task restores `-inprogress`. Other lifecycle states retain the last title.
-The canonical topic and branch name do not acquire these suffixes. See
-[thread lifecycle titles](docs/thread-topic-lifecycle-title.md) for scope and limitations.
+LoEn topic directory, and `dev-<topic>` branch suffix.
 
 ## How isolation works
 

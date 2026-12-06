@@ -54,9 +54,7 @@ chain или LoEn, включая read-only analysis, требует эту ст
 `reference/tasks-legacy-archive`.
 
 Используйте canonical kebab-case `<topic>` для task page, topic цепочки Superpowers или
-директории LoEn topic и suffix ветки `dev-<topic>`. Thread title — best-effort: если
-текущая Codex поверхность не умеет менять или запрашивать UI-title, агент фиксирует
-выбранный topic в разговоре и продолжает.
+директории LoEn topic и suffix ветки `dev-<topic>`.
 
 ## Как работает изоляция
 

@@ -27,8 +27,6 @@ if [[ -f "$agents" ]]; then
   assert_contains "LoEn state path" "$agents_body" "\`docs/loen/<topic>/\`"
   assert_contains "topic rule is controllable-artifact scoped" "$agents_body" "workflow artifacts the agent can control"
   assert_contains "topic rule includes LoEn topic directory" "$agents_body" "LoEn topic directory, for LoEn loop work"
-  assert_contains "thread title is best effort" "$agents_body" "Naming is best effort"
-  assert_contains "inaccessible thread title is not blocking" "$flat_agents_body" "Do not treat an inaccessible UI thread title as a blocking artifact"
   assert_contains "workflow has two recommended routes" "$agents_body" 'Workflow recommendation: direct | chain'
   assert_contains "workflow requires routing discovery" "$flat_agents_body" 'Before selecting a workflow, perform bounded routing discovery'
   assert_contains "missing evidence does not select chain" "$flat_agents_body" 'Absence of evidence is not evidence for chain'
@@ -79,7 +77,6 @@ if [[ -f "$readme" ]]; then
   assert_contains "README workflow boundaries section" "$readme_body" "## Workflow boundaries"
   assert_contains "README separates LoEn and Superpowers" "$readme_body" "IDD->SDD/Superpowers and LoEn are separate workflow systems"
   assert_contains "README LoEn no Superpowers requirement" "$flat_readme_body" "a LoEn loop does not require \`fix-intent\`, \`superpowers:*\`, or"
-  assert_contains "README thread titles best effort" "$readme_body" "Thread titles are best-effort only"
   assert_contains "README documents two recommended workflow routes" "$flat_readme_body" 'Workflow routing has two recommended entries: `direct` and `chain`.'
   assert_contains "README documents chain continuation" "$flat_readme_body" '`execute` is the default; `full` needs both a design-risk category and a named unresolved design decision.'
   assert_contains "README documents state-based verification" "$flat_readme_body" 'Verification evidence is tied to relevant inputs and an exact code-state fingerprint, not to a conversation turn.'
@@ -99,7 +96,6 @@ if [[ -f "$readme_ru" ]]; then
   assert_contains "Russian README workflow boundaries section" "$readme_ru_body" "## Границы workflow"
   assert_contains "Russian README separates LoEn and Superpowers" "$readme_ru_body" "IDD -> SDD/Superpowers и LoEn — отдельные workflow"
   assert_contains "Russian README LoEn no Superpowers requirement" "$readme_ru_body" "активный LoEn loop сам по себе не требует \`fix-intent\`, \`superpowers:*\` или"
-  assert_contains "Russian README thread titles best effort" "$readme_ru_body" "Thread title — best-effort"
   assert_contains "Russian README documents two recommended workflow routes" "$readme_ru_body" 'Маршрутизация workflow рекомендует два входа: `direct` и `chain`.'
   assert_contains "Russian README documents chain continuation" "$readme_ru_body" '`execute` выбирается по умолчанию; для `full` одновременно нужны категория design-risk и явно названное нерешённое design decision.'
   assert_contains "Russian README documents state-based verification" "$flat_readme_ru_body" 'Verification evidence привязывается к релевантным входам и точному fingerprint состояния кода, а не к сообщению в диалоге.'
