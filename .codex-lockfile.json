@@ -1,5 +1,5 @@
 {
-  "version": "rust-v0.172.0",
+  "version": "rust-v0.174.0",
   "asset": "codex-x86_64-unknown-linux-musl.tar.gz",
-  "sha256": "a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392"
+  "sha256": "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1"
 }
