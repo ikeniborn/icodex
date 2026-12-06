@@ -163,10 +163,6 @@ data["hooks"]["UserPromptSubmit"] = [
     entry for entry in data["hooks"]["UserPromptSubmit"]
     if not any(hook.get("command", "").endswith('"$CODEX_HOME/hooks/direct-topic.py"') for hook in entry.get("hooks", []))
 ]
-data["hooks"]["PostToolUse"] = [
-    entry for entry in data["hooks"]["PostToolUse"]
-    if not any(hook.get("command", "").endswith('"$CODEX_HOME/hooks/thread-title.py"') for hook in entry.get("hooks", []))
-]
 print(json.dumps(data["hooks"], separators=(",", ":")))
 PY
 )"
@@ -179,7 +175,7 @@ command = sys.argv[2]
 for event, entries in data["hooks"].items():
     kept = [entry for entry in entries if not any(
         hook.get("command") == command
-        or hook.get("command", "").endswith(('"$CODEX_HOME/hooks/direct-topic.py"', '"$CODEX_HOME/hooks/thread-title.py"'))
+        or hook.get("command", "").endswith('"$CODEX_HOME/hooks/direct-topic.py"')
         for hook in entry.get("hooks", [])
     )]
     for position, entry in enumerate(kept):
@@ -206,12 +202,18 @@ data["hooks"]["PreToolUse"].append({
     "matcher": "*",
     "hooks": [{"type": "command", "command": 'python3 "$CODEX_HOME/hooks/profile-transition.py"'}],
 })
+data["hooks"]["PostToolUse"][0]["hooks"].append({
+    "type": "command", "command": '/usr/bin/python3.10 "$CODEX_HOME/hooks/thread-title.py"',
+})
 with open(path, "w", encoding="utf-8") as stream:
     json.dump(data, stream, indent=2)
     stream.write("\n")
 PY
 ensure_profile_wiring
 assert_eq "legacy bare profile hook is removed" "0" "$(grep -c 'python3 \\"\$CODEX_HOME/hooks/profile-transition.py\\"' "$hooks_file")"
+
+assert_eq "legacy thread-title hook removed" "0" "$(grep -c 'thread-title.py' "$hooks_file")"
+assert_contains "sibling post hook preserved" "$(cat "$hooks_file")" "IDD nudge"
 
 before_hash="$(sha256sum "$hooks_file" | awk '{print $1}')"
 ensure_profile_wiring

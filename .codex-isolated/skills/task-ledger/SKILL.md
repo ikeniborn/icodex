@@ -57,12 +57,11 @@ Input schema is exactly `{kind, occurred_at, actor, summary, evidence}`; persist
 
 Idempotency key: SHA-256 of topic, kind, and canonical redacted evidence hash, truncated to 16 hex characters. Exclude timestamp, actor, and summary. Page replay happens outside helper: skip page keys already durable, then acknowledge confirmed events.
 
-## Thread lifecycle titles
+## Task lifecycle
 
 After resolving the canonical topic, announce `Топик: <topic>` in user-visible commentary before task-specific work.
 Repeat the announcement when switching topics or starting work in another session.
 Before starting or resuming work, create the task page or replace `Current State` with `Lifecycle: in-progress`.
-Reading an existing page does not trigger naming.
 Reuse this lifecycle write within the same active task session; do not repeat it for every prompt.
 Read the current revision immediately before replacing the section and preserve unrelated state fields.
 If binding or storage is unavailable, announce the topic and retain the existing `completion-pending` recovery flow.
@@ -72,32 +71,12 @@ If binding or storage is unavailable, announce the topic and retain the existing
 2. Use `in-progress`, `blocked`, `completion-pending`, or `done` as the state.
 3. When updating lifecycle, replace `Current State` through `wiki_update_page`.
 4. Preserve the existing completion gates before writing `Lifecycle: done`.
-5. Keep title suffixes out of the canonical topic, task-page slug, profile name, and branch name.
-6. Do not replace an automatic lifecycle title with the bare topic.
-7. If naming fails, report the failure and continue the task.
 
 Use this field layout within the section:
 
 ```text
 Topic: example-topic. Route: direct. Lifecycle: in-progress.
 ```
-
-The installed icodex `thread-title.py` hook observes successful task-page writes in the project's configured primary domain.
-Page creation reads `Current State`; updates must replace that section.
-Other sections, failed writes, and history pages do not trigger naming.
-
-| Lifecycle | Thread title |
-|---|---|
-| `in-progress` | `<topic>-inprogress` |
-| `done` | `<topic>-done` |
-| `blocked` or `completion-pending` | Previous title retained. |
-
-Naming is best effort and does not establish task completion.
-Distinguish persisted naming from client display refresh.
-If naming is uncertain, read the persisted thread name before diagnosing a hook failure.
-Report an unavailable read as unverified naming; do not infer success or failure from client display alone.
-Existing sessions need a restart to load a newly installed hook; clients may need a refresh to display titles.
-See `docs/thread-topic-lifecycle-title.md` in the icodex repository for runtime boundaries and verification commands.
 
 ## History segments and domain journal
 
