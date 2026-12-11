@@ -111,6 +111,7 @@ icodex keeps Codex state in two layers:
     ./icodex.sh --full-access   # launch with the filesystem sandbox fully open (warns)
     ./icodex.sh --proxy http://p:8080 -- exec "..."   # route via proxy, forward args to codex
     ./icodex.sh --router framework-glm            # one-run model + provider preset (see below)
+    ./icodex.sh --mcp-server                      # start local MCP server over stdio (see docs/mcp-server.md)
     ./icodex.sh --no-proxy      # skip the proxy for this run
     ./icodex.sh --install       # fetch the pinned binary + create the icodex symlink
     ./icodex.sh --update        # update + re-pin the codex binary only
@@ -497,6 +498,10 @@ Codex runs with managed permissions or `workspace-write`.
 > `sandbox_mode` in the template is the **starting** value for a new project home; on each run
 > icodex re-applies the effective sandbox (see [Sandbox and trust](#sandbox-and-trust)) into
 > that home's `config.toml`.
+
+### Local MCP server (`--mcp-server`)
+
+`./icodex.sh --mcp-server` starts a local MCP server (stdio by default, or loopback-only Streamable HTTP with `--transport http --host 127.0.0.1 --port <port>`) so any MCP-compatible harness can run Codex tasks with explicit `model`, `reasoning_effort`, `--router` presets, sandboxed shell commands (`command/exec`), code review (`review/start`), and profile orchestration (`--run-task` / `--orchestrate`). Default policy is `sandbox=read-only` capped by `--max-sandbox workspace-write`, lightweight `minimal` context profile (outside `/tmp` to preserve Linux `bwrap` sandboxing), fail-closed approval declines, and hybrid sync-with-timeout auto-promotion to async `job_id`. See [`docs/mcp-server.md`](docs/mcp-server.md) for the full tool catalog and harness config examples.
 
 ### Session search policy
 

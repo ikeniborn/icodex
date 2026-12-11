@@ -18,7 +18,7 @@ for m in core/logging core/init core/validation command/args command/router sear
          config/isolated config/permissions config/sandbox config/env config/ca_trust proxy/proxy proxy/stunnel symlink/symlink \
          plugin/superpowers plugin/loen caveman/caveman idd/idd iwiki/iwiki profile/wiring profile/profile \
          pii-proxy/detect pii-proxy/install pii-proxy/status \
-         telemetry/telemetry telemetry/otel telemetry/langfuse launcher/launch; do
+         telemetry/telemetry telemetry/otel telemetry/langfuse launcher/launch mcp/mcp; do
   # shellcheck source=/dev/null
   source "$ICODEX_ROOT/lib/$m.sh"
 done
@@ -29,6 +29,13 @@ main() {
   apply_api_key
   apply_iwiki_env
   parse_args "$@"
+  if [[ "$ICODEX_CMD" == "mcp-server" ]]; then
+    # Preserve pristine MCP stdout on FD 3 and send all Bash bootstrap output to stderr.
+    exec 3>&1 1>&2
+    if _mcp_args_quick_info; then
+      run_mcp_server_quick
+    fi
+  fi
   if (( ICODEX_DISABLE_PROXY )); then
     proxy_disable
   fi
@@ -61,7 +68,11 @@ main() {
   trap 'proxy_cleanup; exit 130' INT
   trap 'proxy_cleanup; exit 143' TERM
   if (( ! ICODEX_DISABLE_PROXY )); then
-    proxy_ensure || return 1
+    if [[ "$ICODEX_CMD" == "mcp-server" ]]; then
+      proxy_ensure 3>&- || return 1
+    else
+      proxy_ensure || return 1
+    fi
   fi
 
   case "$ICODEX_CMD" in
@@ -72,6 +83,9 @@ main() {
       validate_pii_config || exit 1
       install_isolated_pii_proxy || exit 1
       exit 0 ;;
+    mcp-server)
+      run_mcp_server
+      exit $? ;;
   esac
 
   # default: run

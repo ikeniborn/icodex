@@ -13,6 +13,7 @@ reset() {
   ICODEX_FULL_ACCESS=0
   ICODEX_PROFILE_TOPIC=""
   ICODEX_PROFILE_TASK=""
+  ICODEX_MCP_ARGS=()
 }
 
 reset; parse_args --proxy "http://p:8080"
@@ -71,5 +72,11 @@ reset; parse_args --full-access -- foo
 assert_eq "full-access then passthrough" "foo" "${ICODEX_PASSTHROUGH[*]}"
 
 assert_contains "help documents full-access" "$(print_help)" "--full-access"
+
+reset; parse_args --mcp-server --transport http --port 9000 --max-sandbox read-only
+assert_eq "mcp-server cmd" "mcp-server" "$ICODEX_CMD"
+assert_eq "mcp-server args captured" "--transport http --port 9000 --max-sandbox read-only" "${ICODEX_MCP_ARGS[*]}"
+assert_eq "mcp-server leaves passthrough empty" "" "${ICODEX_PASSTHROUGH[*]}"
+assert_contains "help documents mcp-server" "$(print_help)" "--mcp-server"
 
 finish
