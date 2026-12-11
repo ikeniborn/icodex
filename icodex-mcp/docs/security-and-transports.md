@@ -1,0 +1,56 @@
+# Безопасность и транспорты `icodex-mcp`
+
+## Модель безопасности (Fail-Closed)
+
+Сервер спроектирован для неинтерактивного (headless) запуска из любых локальных агентных харнесов, где нельзя зависать на ручных запросах подтверждения и нельзя допускать скрытой эскалации прав.
+
+### 1. Политика песочницы и потолок прав
+- По умолчанию каждый вызов работает с `sandbox="read-only"` и `approvalPolicy="never"`.
+- Сервер принудительно ограничивает запрашиваемый `sandbox` потолком `--max-sandbox` (по умолчанию `workspace-write`). Для разрешения `danger-full-access` пользователь обязан явно запустить сервер с `--max-sandbox danger-full-access`.
+- Все MCP-дома (`CODEX_HOME`) размещаются под `$ICODEX_HOMES_DIR/_mcp/` (никогда в `/tmp`), что гарантирует реальную работу Linux `bwrap`-изоляции (проверено живым тестом `tests/test_mcp_live_smoke.sh`: запись в `read-only` блокируется ядром с `Read-only file system`, запись в `workspace-write` работает).
+
+### 2. Ограничение директорий (`--allowed-root`)
+- При передаче `--allowed-root <path>` (или `ICODEX_MCP_ALLOWED_ROOTS`) сервер проверяет каждый `cwd` и каждый элемент `writable_roots` через `os.path.realpath` (полное разрешение симлинков).
+- Попытка выйти за разрешённые корни (включая symlink-escape или `..`) отклоняется до запуска любого процесса с кодом `allowed_root_violation`.
+
+### 3. Защита от вложенной рекурсии и подмены окружения
+- Сервер отслеживает переменную `ICODEX_MCP_DEPTH` (увеличивает на `+1` в окружении дочерних воркеров) и отказывает при `current_depth >= max_depth` (по умолчанию `2`).
+- В `icodex_exec_command.env` заблокировано переопределение зарезервированных ключей `ICODEX_MCP_DEPTH`, `ICODEX_MCP_MAX_DEPTH` и `CODEX_HOME`.
+- В `backend="exec"` пользовательский `prompt` всегда отделяется от опций через `--`, исключая инъекцию флагов CLI.
+- В числовых параметрах (`timeout_ms`, `output_bytes_cap`, `limit`) строго отклоняются `bool` (`True`/`False`) и отрицательные значения.
+
+### 4. Fail-Closed обработка `ServerRequest`
+Если `codex app-server` в headless-режиме неожиданно присылает запрос подтверждения или интерактивного ввода, `AppServerProcess` немедленно отвечает валидным по JSON-схеме Codex отказом (не зависает и не возвращает `-32601`):
+- `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` -> `{"decision": "decline"}`
+- `applyPatchApproval`, `execCommandApproval` -> `{"decision": {"denied": {"rejection": "..."}}}` (с атрибуцией и по `threadId`, и по `conversationId`)
+- `item/permissions/requestApproval` -> `{"permissions": {}, "scope": "turn"}`
+- `mcpServer/elicitation/request` -> `{"action": "decline"}`
+- `item/tool/requestUserInput` -> `{"answers": {}}`
+- `item/tool/call` -> `{"contentItems": [], "success": false}`
+- `account/chatgptAuthTokens/refresh` -> ошибка `-32601` (без несанкционированного обновления токенов).
+
+### 5. Защита секретов
+- `icodex_list_models` и `icodex_status` никогда не возвращают значения API-ключей, токенов роутера или заголовков — только булев флаг `ready` и имена отсутствующих переменных `missing_env_keys`.
+
+---
+
+## Транспорты и протокол MCP
+
+Поддерживается согласование версий MCP: `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`.
+
+### 1. `stdio` (по умолчанию)
+- Формат: newline-delimited JSON-RPC 2.0 (одна JSON-строка на сообщение).
+- FD-3 изоляция в `icodex.sh` и `icodex-mcp/mcp.sh` гарантирует 0 байт постороннего вывода на `stdout`.
+- **Защита от oversized-строк:** при получении строки больше буфера `StdioTransport` аккуратно дочитывает и отбрасывает остаток строки, возвращает JSON-RPC ошибку `-32600` и продолжает обслуживать последующие запросы без падения сервера.
+- **Корректное завершение:** `SIGTERM`/`SIGINT` отменяет активные задачи (отличая отмену по выключению сервера от клиентского `notifications/cancelled`), останавливает пул `app-server`, очищает `ICODEX_MCP_RUNTIME_DIR` и не оставляет зомби-процессов.
+
+### 2. Loopback-only Streamable HTTP (`--transport http`)
+- **Только loopback:** привязка разрешена только к `127.0.0.1`, `::1` или `localhost`; любой другой `--host` (например `0.0.0.0`) отклоняется на старте с кодом возврата `2`.
+- **Защита от DNS rebinding и CSRF:**
+  - Проверка заголовка `Host` (только loopback-хосты).
+  - Проверка заголовка `Origin` (если передан браузером/клиентом — разрешены только loopback-источники или явно перечисленные в `--allowed-origin`).
+- **Аутентификация:** обязательный заголовок `Authorization: Bearer <token>` со сравнением через `hmac.compare_digest` (если токен не передан, генерируется криптостойкий одноразовый токен через `secrets.token_urlsafe(32)`).
+- **HTTP-ограничения и возможности:**
+  - Максимальный размер тела запроса — **4 MiB** (иначе `413 Payload Too Large`); отрицательные `Content-Length` и некорректные/отрицательные размеры chunk отклоняются с `400 Bad Request`.
+  - Поддержка `Transfer-Encoding: chunked` (включая chunk trailers), `Mcp-Session-Id` (`POST /mcp`, `DELETE /mcp`), JSON-RPC batch-массивов и SSE-потока прогресса (`Accept: text/event-stream`).
+  - При выключении сервера все активные клиентские задачи аккуратно отменяются.

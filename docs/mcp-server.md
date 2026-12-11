@@ -2,6 +2,8 @@
 
 `icodex --mcp-server` exposes isolated Codex CLI capabilities to any local MCP-compatible harness (Claude Code, Codex, Cursor, Gemini CLI, Windsurf, custom agents) over **stdio** (default) or **loopback-only Streamable HTTP**.
 
+> For a detailed Russian local setup guide and functional documentation, see [`icodex-mcp/README.md`](../icodex-mcp/README.md) and [`icodex-mcp/docs/`](../icodex-mcp/docs/).
+
 ## Architecture
 
 - **Backend:** Pooled, multiplexed `codex app-server --stdio` processes (pure Python 3.10+ stdlib `asyncio`, zero third-party packages, no `tomllib`), with an opt-in `backend="exec"` fallback (`codex exec --json`).
