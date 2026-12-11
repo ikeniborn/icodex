@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
-from . import __version__
+from version import __version__
 
 ProgressCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 

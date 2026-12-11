@@ -17,16 +17,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import __version__
-from .app_server_client import AppServerError, AppServerPool, TurnCollector
-from .homes import (
+from version import __version__
+from app_server_client import AppServerError, AppServerPool, TurnCollector
+from homes import (
     list_router_presets,
     prepare_minimal_home,
     prepare_project_home,
     resolve_router_preset,
 )
-from .jobs import CancelHook, Job, JobManager, ProgressSender
-from .security import (
+from jobs import CancelHook, Job, JobManager, ProgressSender
+from security import (
     CONTEXT_PROFILES,
     SANDBOX_MODES,
     PolicyError,
@@ -34,7 +34,7 @@ from .security import (
     build_sandbox_policy,
     redact_secrets,
 )
-from . import toml_lite
+import toml_lite
 
 _TOPIC_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")

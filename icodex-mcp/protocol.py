@@ -7,9 +7,9 @@ import contextlib
 import json
 from typing import Any, Awaitable, Callable
 
-from . import __version__
-from .jobs import CancelHook
-from .tools import RuntimeContext, dispatch_tool, get_tool_definitions
+from version import __version__
+from jobs import CancelHook
+from tools import RuntimeContext, dispatch_tool, get_tool_definitions
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"

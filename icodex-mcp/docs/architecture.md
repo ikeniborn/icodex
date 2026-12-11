@@ -13,17 +13,16 @@ icodex-mcp/
 │   └── security-and-transports.md # Безопасность, песочница, stdio и HTTP
 ├── mcp.sh                       # Bash-обёртка запуска (FD-3 изоляция, PII/Langfuse, trap)
 ├── server.py                    # CLI-точка входа Python 3.10+ stdlib (asyncio)
-└── icodex_mcp/                  # Python-пакет без сторонних зависимостей
-    ├── __init__.py              # Версия сервера
-    ├── protocol.py              # JSON-RPC 2.0 / MCP-диспетчер, прогресс, отмена
-    ├── transport_stdio.py       # Stdio-транспорт с защитой от oversized-строк
-    ├── transport_http.py        # Loopback-only Streamable HTTP (SSE, chunked, batch)
-    ├── app_server_client.py     # Пул мультиплексированных процессов codex app-server
-    ├── tools.py                 # Реализация и плоские схемы всех 11 инструментов
-    ├── homes.py                 # Подготовка изолированных CODEX_HOME и router.toml
-    ├── jobs.py                  # Реестр джобов, авто-промоушен по таймауту, отмена
-    ├── security.py              # Валидация sandbox, allowed_roots, depth, HTTP Origin/Host
-    └── toml_lite.py             # Минимальный TOML-парсер на Python 3.10 (без tomllib)
+├── version.py                   # Версия сервера
+├── protocol.py                  # JSON-RPC 2.0 / MCP-диспетчер, прогресс, отмена
+├── transport_stdio.py           # Stdio-транспорт с защитой от oversized-строк
+├── transport_http.py            # Loopback-only Streamable HTTP (SSE, chunked, batch)
+├── app_server_client.py         # Пул мультиплексированных процессов codex app-server
+├── tools.py                     # Реализация и плоские схемы всех 11 инструментов
+├── homes.py                     # Подготовка изолированных CODEX_HOME и router.toml
+├── jobs.py                      # Реестр джобов, авто-промоушен по таймауту, отмена
+├── security.py                  # Валидация sandbox, allowed_roots, depth, HTTP Origin/Host
+└── toml_lite.py                 # Минимальный TOML-парсер на Python 3.10 (без tomllib)
 ```
 
 ## Выбор движка: пул `codex app-server` + fallback `codex exec`
@@ -31,7 +30,7 @@ icodex-mcp/
 В `codex-cli 0.175+` отсутствует встроенная команда `codex mcp-server`, поэтому `icodex-mcp` реализует собственный слой управления поверх двух бэкендов:
 
 1. **Основной бэкенд (`backend="app-server"`, по умолчанию):**
-   - Пул `AppServerPool` (`icodex_mcp/app_server_client.py`) запускает один долгоживущий процесс `codex app-server --stdio` на каждую уникальную пару `(codex_home, openai_base_url)` и выгружает простаивающие процессы по `--idle-ttl` (600 с).
+   - Пул `AppServerPool` (`icodex-mcp/app_server_client.py`) запускает один долгоживущий процесс `codex app-server --stdio` на каждую уникальную пару `(codex_home, openai_base_url)` и выгружает простаивающие процессы по `--idle-ttl` (600 с).
    - Один процесс мультиплексирует параллельные запросы (проверено детерминированными пробами), сохраняет ~0 мс тёплого старта (~230 мс холодного) и принимает per-thread параметры `model`, `effort`, `modelProvider`, inline `config.model_providers` из `router.toml`, `config.mcp_servers.<id>.enabled = false`.
    - Обеспечивает нативный `model/list`, `command/exec`, `review/start`, `thread/resume`, `thread/fork`, `turn/interrupt` и автоматическое пересоздание воркера при аварийном завершении процесса.
    - Предотвращает гонки на одном треде: попытка запустить второй параллельный turn на активном `thread_id` отклоняется fail-closed с `thread_busy`, а устаревшие `_early_events` очищаются перед новым запуском.
@@ -59,7 +58,7 @@ exec 3>&1 1>&2
 
 ## Изоляция `CODEX_HOME` и профили контекста (`minimal` / `project`)
 
-Эмпирические проверки на `codex-cli 0.175+` выявили два критичных инварианта, которые учтены в `icodex_mcp/homes.py`:
+Эмпирические проверки на `codex-cli 0.175+` выявили два критичных инварианта, которые учтены в `icodex-mcp/homes.py`:
 
 1. **`CODEX_HOME` никогда не размещается в `/tmp`:** при `CODEX_HOME` под `/tmp` Linux `bwrap` падает на любой песочной команде с `bwrap: execvp codex-linux-sandbox: No such file or directory`. Все MCP-дома живут в `$ICODEX_HOMES_DIR/_mcp/`, а попытка разместить дом в `/tmp` отклоняется fail-closed.
 2. **Общий интерактивный `$CODEX_HOME` не переиспользуется напрямую:** в нём всегда загружается 54 KB `AGENTS.md` (даже с `project_doc_max_bytes=0`), подключены `prompt.rules` (конфликтующие с `approvalPolicy="never"`) и хуки, а `ensure_iwiki_binding` создаёт неотслеживаемый `.iwiki.toml` в целевом `cwd`.
@@ -78,7 +77,7 @@ exec 3>&1 1>&2
 
 ## Гибридная модель выполнения долгих задач
 
-Задачи с высоким уровнем размышления (`high`, `xhigh`, `max`), крупные ревью и `--orchestrate` могут выполняться дольше RPC-таймаута харнеса (обычно 60–300 с). `JobManager` (`icodex_mcp/jobs.py`) решает это без разрыва выполнения:
+Задачи с высоким уровнем размышления (`high`, `xhigh`, `max`), крупные ревью и `--orchestrate` могут выполняться дольше RPC-таймаута харнеса (обычно 60–300 с). `JobManager` (`icodex-mcp/jobs.py`) решает это без разрыва выполнения:
 
 1. При вызове `icodex_run`, `icodex_review`, `icodex_run_task` или `icodex_orchestrate` запускается фоновая задача в `JobManager`.
 2. Если `async_mode=false` (по умолчанию), сервер ждёт завершения до `timeout_seconds` (по умолчанию `120` с), попутно отправляя клиенту упорядоченные уведомления `notifications/progress` (если клиент передал `_meta.progressToken`).
@@ -88,4 +87,4 @@ exec 3>&1 1>&2
 
 ## Совместимость с Python 3.10
 
-Системный `/usr/bin/python3` на целевых Linux-хостах (Ubuntu 22.04) имеет версию 3.10.12 и не содержит модуль `tomllib` (появился в 3.11). Вместо внешней зависимости реализован `icodex_mcp/toml_lite.py`, покрывающий формат `.codex-isolated/router.toml` и `config.toml`; отсутствие импорта `tomllib` проверяется автоматическим тестом в `tests/test_mcp_protocol.py`.
+Системный `/usr/bin/python3` на целевых Linux-хостах (Ubuntu 22.04) имеет версию 3.10.12 и не содержит модуль `tomllib` (появился в 3.11). Вместо внешней зависимости реализован `icodex-mcp/toml_lite.py`, покрывающий формат `.codex-isolated/router.toml` и `config.toml`; отсутствие импорта `tomllib` проверяется автоматическим тестом в `tests/test_mcp_protocol.py`.

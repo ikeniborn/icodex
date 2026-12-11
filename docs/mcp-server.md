@@ -8,7 +8,7 @@
 
 - **Backend:** Pooled, multiplexed `codex app-server --stdio` processes (pure Python 3.10+ stdlib `asyncio`, zero third-party packages, no `tomllib`), with an opt-in `backend="exec"` fallback (`codex exec --json`).
 - **FD-3 stdout isolation:** The Bash entrypoint (`icodex.sh` + `icodex-mcp/mcp.sh`) moves original stdout to FD 3 (`exec 3>&1 1>&2`) before bootstrap so zero non-JSON bytes can ever corrupt MCP stdio.
-- **Directory layout:** The MCP server implementation lives in `icodex-mcp/` (`icodex-mcp/mcp.sh`, `icodex-mcp/server.py`, and pure-stdlib package `icodex-mcp/icodex_mcp/`).
+- **Directory layout:** The MCP server implementation lives flat in `icodex-mcp/` (`mcp.sh`, `server.py`, and pure-stdlib modules `app_server_client.py`, `homes.py`, `jobs.py`, `protocol.py`, `security.py`, `toml_lite.py`, `tools.py`, `transport_http.py`, `transport_stdio.py`, `version.py`).
 - **Per-instance helper isolation:** PII proxy and Langfuse helper PID/log/state files live in a private per-server-instance temp dir cleaned up on exit, preventing multi-harness collisions.
 - **Linux `bwrap` sandbox preservation:** All MCP `CODEX_HOME` directories live under `$ICODEX_HOMES_DIR/_mcp/` (never `/tmp`, which breaks Linux `bwrap` with `bwrap: execvp codex-linux-sandbox: No such file or directory`).
 

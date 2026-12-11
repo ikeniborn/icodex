@@ -18,8 +18,8 @@ import secrets
 import sys
 from typing import Any
 
-from .protocol import MCPProtocol
-from .security import (
+from protocol import MCPProtocol
+from security import (
     is_loopback_host,
     validate_bearer_token,
     validate_http_host_header,

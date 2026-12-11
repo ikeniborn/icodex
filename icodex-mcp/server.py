@@ -18,20 +18,20 @@ _REPO_ROOT = _MCP_DIR.parent
 if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
-from icodex_mcp import __version__
-from icodex_mcp.app_server_client import AppServerPool
-from icodex_mcp.jobs import JobManager
-from icodex_mcp.protocol import MCPProtocol
-from icodex_mcp.security import (
+from version import __version__
+from app_server_client import AppServerPool
+from jobs import JobManager
+from protocol import MCPProtocol
+from security import (
     CONTEXT_PROFILES,
     SANDBOX_MODES,
     SecurityConfig,
     is_loopback_host,
     parse_allowed_roots,
 )
-from icodex_mcp.tools import RuntimeContext
-from icodex_mcp.transport_http import StreamableHttpTransport
-from icodex_mcp.transport_stdio import StdioTransport
+from tools import RuntimeContext
+from transport_http import StreamableHttpTransport
+from transport_stdio import StdioTransport
 
 
 def _env_int(name: str, default: int) -> int:

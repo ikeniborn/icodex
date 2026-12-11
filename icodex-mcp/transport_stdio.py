@@ -8,7 +8,7 @@ import json
 import sys
 from typing import Any, BinaryIO
 
-from .protocol import MCPProtocol
+from protocol import MCPProtocol
 
 
 class StdioTransport:

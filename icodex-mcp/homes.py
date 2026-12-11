@@ -19,8 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from . import toml_lite
-from .security import PolicyError
+import toml_lite
+from security import PolicyError
 
 _PRESET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _TEMPLATE_MANAGED_KEYS = ("model", "model_provider", "model_reasoning_effort", "web_search")

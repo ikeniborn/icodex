@@ -21,13 +21,13 @@ for _p in (str(MCP_DIR), str(REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from icodex_mcp import toml_lite
-from icodex_mcp.app_server_client import AppServerPool
-from icodex_mcp.jobs import JobManager
-from icodex_mcp.protocol import MCPProtocol
-from icodex_mcp.security import SecurityConfig
-from icodex_mcp.tools import RuntimeContext, get_tool_definitions
-from icodex_mcp.transport_http import StreamableHttpTransport
+import toml_lite
+from app_server_client import AppServerPool
+from jobs import JobManager
+from protocol import MCPProtocol
+from security import SecurityConfig
+from tools import RuntimeContext, get_tool_definitions
+from transport_http import StreamableHttpTransport
 
 
 class TestSchemaAndStdlibInvariants(unittest.TestCase):
@@ -522,7 +522,7 @@ class TestStreamableHttpTransport(unittest.IsolatedAsyncioTestCase):
 
 class TestStdioResilienceAndPiiIsolation(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_oversized_line_returns_error_and_recovers(self) -> None:
-        from icodex_mcp.transport_stdio import StdioTransport
+        from transport_stdio import StdioTransport
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
