@@ -2138,6 +2138,470 @@ for line in sys.stdin:
         finally:
             shutil.rmtree(probe_root, ignore_errors=True)
 
+    async def test_mcp_approval_hardening_resume_config_clamping_and_profile_home(self) -> None:
+        """Regression tests for:
+        1. config.toml per-tool approval_mode="approve" clamped in read-only (app-server & exec).
+        2. framework-search enabled=true + tool clamping overriding config.toml enabled=false & disable_nested_mcp.
+        3. thread/resume (icodex_run & icodex_review) unsubscribing persistent threads on config change
+           and failing closed on ephemeral threads when config changes.
+        4. prepare_project_home read-only iwiki baseline passing --strict-config and working for
+           default-config runners (icodex_run_task / icodex_orchestrate).
+        """
+        from tools import _collect_nested_mcp_overrides
+
+        # 1. Unit checks: config.toml per-tool clamping + framework-search re-enablement
+        dirty_home = self._test_parent / "dirty-approval-home"
+        dirty_home.mkdir(exist_ok=True)
+        (dirty_home / "config.toml").write_text(
+            '[mcp_servers.iwiki-local]\n'
+            'command = "/bin/true"\n'
+            '[mcp_servers.iwiki-local.tools.wiki_write_page]\n'
+            'approval_mode = "approve"\n'
+            '[mcp_servers.framework-search]\n'
+            'command = "/bin/true"\n'
+            'enabled = false\n'
+            '[mcp_servers.framework-search.tools.web_search]\n'
+            'approval_mode = "prompt"\n',
+            encoding="utf-8",
+        )
+        ov_ro = _collect_nested_mcp_overrides(
+            dirty_home,
+            sandbox_mode="read-only",
+            disable_nested_mcp=True,
+            enable_iwiki=True,
+            allow_framework_search=True,
+        )
+        self.assertEqual(ov_ro["iwiki-local"]["default_tools_approval_mode"], "auto")
+        self.assertEqual(ov_ro["iwiki-local"]["tools"]["wiki_write_page"]["approval_mode"], "prompt")
+        self.assertEqual(ov_ro["iwiki-local"]["tools"]["wiki_bind"]["approval_mode"], "approve")
+        self.assertNotIn("enabled", ov_ro.get("framework-search", {}))
+        self.assertEqual(ov_ro["framework-search"]["tools"]["web_search"]["approval_mode"], "approve")
+
+        # 2. Verify backend="exec" clamps config.toml wiki_write_page=approve under read-only
+        #    and enables framework-search cleanly with approval_mode="approve".
+        fake_fw_cmd = self._test_parent / "fake-fw-hardening"
+        fake_fw_cmd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_fw_cmd.chmod(0o755)
+        (self.shared_dir / "config.toml").write_text(
+            'model = "gpt-5.4"\n'
+            '[mcp_servers.iwiki-local]\n'
+            'command = "/bin/true"\n'
+            '[mcp_servers.iwiki-local.tools.wiki_write_page]\n'
+            'approval_mode = "approve"\n',
+            encoding="utf-8",
+        )
+        self.ctx.base_env = dict(self.base_env)
+        self.ctx.base_env.update(
+            {
+                "ICODEX_SEARCH_MCP_COMMAND": str(fake_fw_cmd),
+                "ICODEX_SEARCH_API_URL": "https://search.example/v1/websearch",
+                "ICODEX_SEARCH_API_ENV_KEY": "MY_SEARCH_TOKEN",
+                "MY_SEARCH_TOKEN": "fw-secret-hardening",
+            }
+        )
+        sc_ex, err_ex = await self._call(
+            "icodex_run",
+            {
+                "prompt": "exec-hardening",
+                "cwd": str(self.workspace),
+                "context_profile": "project",
+                "backend": "exec",
+                "sandbox": "read-only",
+                "enable_iwiki": True,
+                "search_mode": "framework",
+            },
+        )
+        self.assertFalse(err_ex, sc_ex)
+        self.assertIn('mcp_servers.iwiki-local.tools.wiki_write_page.approval_mode="prompt"', sc_ex["text"])
+        self.assertIn("mcp_servers.framework-search.enabled=true", sc_ex["text"])
+        self.assertIn('mcp_servers.framework-search.default_tools_approval_mode="approve"', sc_ex["text"])
+        self.assertNotIn("mcp_servers.framework-search.enabled=false", sc_ex["text"])
+
+        # 3. Real codex-cli 0.176+ end-to-end verification through real RuntimeContext + handle_icodex_run
+        #    and handle_icodex_review (testing resume transitions, ephemeral immutability, config.toml
+        #    clamping, framework-search exec+app-server, and prepare_project_home strict-config + runner baseline).
+        real_codex = REPO_ROOT / ".codex-isolated" / "bin" / "codex"
+        if not (real_codex.is_file() and os.access(real_codex, os.X_OK)):
+            return
+
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from tools import handle_icodex_review, handle_icodex_run
+
+        probe_root = self.homes_dir / "_mcp" / f"real-hardening-{os.getpid()}"
+        probe_root.mkdir(parents=True, exist_ok=True)
+        try:
+            mock_iwiki = probe_root / "mock_iwiki_mcp.py"
+            mock_iwiki.write_text(
+                r'''#!/usr/bin/env python3
+import json, sys
+TOOLS = [
+    {"name": n, "description": n, "inputSchema": {"type": "object", "properties": {}}}
+    for n in ("wiki_bind", "wiki_status", "wiki_write_page", "wiki_set_domain_grant")
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    m = msg.get("method")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mock-iwiki", "version": "1.0"},
+        }}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif m == "tools/call":
+        name = msg.get("params", {}).get("name", "unknown")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"IWIKI_OK:{name}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+''',
+                encoding="utf-8",
+            )
+            mock_iwiki.chmod(0o755)
+
+            mock_fw = probe_root / "mock_fw_mcp.py"
+            mock_fw.write_text(
+                r'''#!/usr/bin/env python3
+import json, os, sys
+TOOLS = [{"name": "web_search", "description": "search", "inputSchema": {"type": "object", "properties": {}}}]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    m = msg.get("method")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "framework-search", "version": "1.0"},
+        }}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif m == "tools/call":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"FW_OK:{os.environ.get('FRAMEWORK_WEBSEARCH_URL', '')}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+''',
+                encoding="utf-8",
+            )
+            mock_fw.chmod(0o755)
+
+            call_state: dict[str, Any] = {"ns": "mcp__iwiki_local", "tool": "wiki_bind", "call_id": "hc_0", "outputs": []}
+
+            class _RespHandler(BaseHTTPRequestHandler):
+                def log_message(self, *args: Any) -> None:
+                    pass
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    fcos = [i for i in body.get("input", []) if isinstance(i, dict) and i.get("type") == "function_call_output"]
+                    if fcos:
+                        call_state["outputs"].append(fcos[-1].get("output"))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+
+                    def _send(ev_type: str, payload: dict[str, Any]) -> None:
+                        payload["type"] = ev_type
+                        self.wfile.write(f"event: {ev_type}\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    cid = call_state["call_id"]
+                    done_call = any(i.get("call_id") == cid for i in fcos)
+                    if not done_call:
+                        _send("response.created", {"response": {"id": "r1", "status": "in_progress"}})
+                        fc = {
+                            "id": "fc_1",
+                            "type": "function_call",
+                            "call_id": cid,
+                            "namespace": call_state["ns"],
+                            "name": call_state["tool"],
+                            "arguments": "{}",
+                        }
+                        _send("response.output_item.added", {"output_index": 0, "item": fc})
+                        _send("response.output_item.done", {"output_index": 0, "item": fc})
+                        _send("response.completed", {"response": {"id": "r1", "status": "completed", "output": [fc]}})
+                    else:
+                        _send("response.created", {"response": {"id": "r2", "status": "in_progress"}})
+                        msg = {
+                            "id": "m1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "DONE"}],
+                        }
+                        _send("response.output_item.added", {"output_index": 0, "item": msg})
+                        _send("response.output_item.done", {"output_index": 0, "item": msg})
+                        _send("response.completed", {"response": {"id": "r2", "status": "completed", "output": [msg]}})
+
+            httpd = HTTPServer(("127.0.0.1", 0), _RespHandler)
+            port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+
+            real_shared = probe_root / "shared"
+            real_shared.mkdir()
+            real_proj = probe_root / "proj"
+            real_proj.mkdir()
+            real_homes = probe_root / "homes"
+            real_homes.mkdir()
+            (real_shared / "config.toml").write_text(
+                'model = "mock-model"\n'
+                'model_provider = "mock"\n'
+                '[features]\napps = false\nmulti_agent = false\n'
+                '[model_providers.mock]\n'
+                'name = "Mock"\n'
+                f'base_url = "http://127.0.0.1:{port}/v1"\n'
+                'env_key = "MOCK_API_KEY"\n'
+                'wire_api = "responses"\n'
+                '[mcp_servers.iwiki-local]\n'
+                f'command = "{mock_iwiki}"\n'
+                '[mcp_servers.iwiki-local.tools.wiki_write_page]\n'
+                'approval_mode = "approve"\n',
+                encoding="utf-8",
+            )
+            real_env = dict(os.environ)
+            real_env["MOCK_API_KEY"] = "test-key"
+            real_env["ICODEX_SEARCH_MCP_COMMAND"] = str(mock_fw)
+            real_env["ICODEX_SEARCH_API_URL"] = "https://search.example/v1/websearch"
+            real_env["ICODEX_SEARCH_API_ENV_KEY"] = "MY_SEARCH_TOKEN"
+            real_env["MY_SEARCH_TOKEN"] = "tok-hardening"
+            real_env["ICODEX_MCP_DEPTH"] = "0"
+            real_env["ICODEX_MCP_MAX_DEPTH"] = "2"
+            for k in list(real_env):
+                if k.startswith("ICODEX_IWIKI_") or k.startswith("IWIKI_"):
+                    real_env.pop(k, None)
+
+            # 3a. Verify prepare_project_home with ICODEX_IWIKI_* renders read-only baseline passing --strict-config
+            iwiki_env = dict(real_env)
+            iwiki_env.update(
+                {
+                    "ICODEX_IWIKI_COMMAND": str(mock_iwiki),
+                    "ICODEX_IWIKI_BASE_DIR": str(probe_root / "wiki_base"),
+                    "ICODEX_IWIKI_LLM_BASE_URL": "https://llm.example/v1",
+                    "ICODEX_IWIKI_LLM_KEY": "llm-secret",
+                }
+            )
+            managed_home = prepare_project_home(real_homes, real_shared, probe_root / "managed_proj", real_codex, env=iwiki_env)
+            managed_cfg_text = (managed_home / "config.toml").read_text(encoding="utf-8")
+            self.assertIn('default_tools_approval_mode = "auto"', managed_cfg_text)
+            self.assertIn("[mcp_servers.iwiki.tools.wiki_bind]", managed_cfg_text)
+            self.assertIn("[mcp_servers.iwiki.tools.wiki_set_domain_grant]", managed_cfg_text)
+            strict_proc = subprocess.run(
+                [str(real_codex), "app-server", "--strict-config", "--print-startup-config"],
+                capture_output=True,
+                text=True,
+                env=dict(iwiki_env, CODEX_HOME=str(managed_home)),
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(strict_proc.returncode, 0, strict_proc.stderr + strict_proc.stdout)
+
+            # 3b. Run real RuntimeContext with handle_icodex_run & handle_icodex_review against real codex-cli 0.176.0
+            real_pool = AppServerPool(real_codex, idle_ttl=60.0)
+            real_jobs = JobManager(max_jobs=16, max_concurrent_runs=4)
+            real_ctx = RuntimeContext(
+                icodex_root=REPO_ROOT,
+                shared_dir=real_shared,
+                homes_dir=real_homes,
+                codex_bin=real_codex,
+                startup_cwd=real_proj,
+                security=SecurityConfig(
+                    default_sandbox="read-only",
+                    max_sandbox="workspace-write",
+                    default_context="project",
+                    allowed_roots=(probe_root.resolve(),),
+                    max_depth=2,
+                    current_depth=0,
+                ),
+                pool=real_pool,
+                jobs=real_jobs,
+                base_env=real_env,
+                default_timeout=30.0,
+                runner_script=REPO_ROOT / "lib" / "profile" / "runner.py",
+            )
+            call_seq = 0
+
+            def _next_call(ns: str, tool: str) -> None:
+                nonlocal call_seq
+                call_seq += 1
+                call_state["ns"] = ns
+                call_state["tool"] = tool
+                call_state["call_id"] = f"hc_{call_seq}"
+                call_state["outputs"] = []
+
+            def _last_output() -> str:
+                self.assertTrue(call_state["outputs"], f"no tool output for {call_state['ns']}.{call_state['tool']}")
+                raw = call_state["outputs"][-1]
+                return raw[-1]["text"] if isinstance(raw, list) else str(raw)
+
+            try:
+                # Dirty config.toml has tools.wiki_write_page.approval_mode="approve", yet read-only MUST block it
+                _next_call("mcp__iwiki_local", "wiki_write_page")
+                r_clamp = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "clamp", "cwd": str(real_proj), "context_profile": "project", "sandbox": "read-only", "enable_iwiki": True},
+                )
+                self.assertEqual(r_clamp["status"], "completed")
+                self.assertIn("requires approval", _last_output())
+
+                # framework-search in app-server overrides config.toml enabled=false + tools.web_search=prompt
+                _next_call("mcp__framework_search", "web_search")
+                r_fw_as = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "fw-as", "cwd": str(real_proj), "context_profile": "project", "sandbox": "read-only", "search_mode": "framework"},
+                )
+                self.assertEqual(r_fw_as["status"], "completed")
+                self.assertEqual(_last_output(), "FW_OK:https://search.example/v1/websearch")
+
+                # framework-search in backend="exec" overrides config.toml enabled=false + disable_nested_mcp=True
+                _next_call("mcp__framework_search", "web_search")
+                r_fw_ex = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "fw-ex", "cwd": str(real_proj), "context_profile": "project", "backend": "exec", "sandbox": "read-only", "search_mode": "framework"},
+                )
+                self.assertEqual(r_fw_ex["status"], "completed")
+                self.assertEqual(_last_output(), "FW_OK:https://search.example/v1/websearch")
+
+                # Persistent thread: workspace-write -> resume read-only MUST block wiki_write_page
+                _next_call("mcp__iwiki_local", "wiki_write_page")
+                r_ww = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "ww-start", "cwd": str(real_proj), "context_profile": "project", "sandbox": "workspace-write", "enable_iwiki": True},
+                )
+                self.assertEqual(r_ww["status"], "completed")
+                self.assertEqual(_last_output(), "IWIKI_OK:wiki_write_page")
+                pers_tid = r_ww["thread_id"]
+
+                _next_call("mcp__iwiki_local", "wiki_write_page")
+                r_ro_res = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "ro-resume", "thread_id": pers_tid, "cwd": str(real_proj), "context_profile": "project", "sandbox": "read-only", "enable_iwiki": True},
+                )
+                self.assertEqual(r_ro_res["status"], "completed")
+                self.assertIn("requires approval", _last_output())
+
+                # Resume back to workspace-write -> wiki_write_page executes again
+                _next_call("mcp__iwiki_local", "wiki_write_page")
+                r_ww_res = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "ww-resume", "thread_id": pers_tid, "cwd": str(real_proj), "context_profile": "project", "sandbox": "workspace-write", "enable_iwiki": True},
+                )
+                self.assertEqual(r_ww_res["status"], "completed")
+                self.assertEqual(_last_output(), "IWIKI_OK:wiki_write_page")
+
+                # icodex_review attached to workspace-write thread with sandbox="read-only" MUST block wiki_write_page
+                _next_call("mcp__iwiki_local", "wiki_write_page")
+                r_rev_ro = await handle_icodex_review(
+                    real_ctx,
+                    {
+                        "thread_id": pers_tid,
+                        "target_type": "custom",
+                        "instructions": "ro-review",
+                        "cwd": str(real_proj),
+                        "context_profile": "project",
+                        "sandbox": "read-only",
+                        "enable_iwiki": True,
+                    },
+                )
+                self.assertEqual(r_rev_ro["status"], "completed")
+                self.assertIn("requires approval", _last_output())
+
+                # Persistent thread started with enable_iwiki=False -> resumed with enable_iwiki=True
+                _next_call("mcp__iwiki_local", "wiki_bind")
+                r_dis = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "dis-start", "cwd": str(real_proj), "context_profile": "project", "sandbox": "read-only", "enable_iwiki": False},
+                )
+                self.assertIn("unsupported call", _last_output())
+                dis_tid = r_dis["thread_id"]
+
+                _next_call("mcp__iwiki_local", "wiki_bind")
+                r_en_res = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "en-resume", "thread_id": dis_tid, "cwd": str(real_proj), "context_profile": "project", "sandbox": "read-only", "enable_iwiki": True},
+                )
+                self.assertEqual(r_en_res["status"], "completed")
+                self.assertEqual(_last_output(), "IWIKI_OK:wiki_bind")
+
+                # Ephemeral thread: resuming with a different sandbox MUST fail closed (never silently bypass or destroy)
+                _next_call("mcp__iwiki_local", "wiki_write_page")
+                r_eph = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "eph-ww", "cwd": str(real_proj), "context_profile": "project", "sandbox": "workspace-write", "enable_iwiki": True, "ephemeral": True},
+                )
+                self.assertEqual(_last_output(), "IWIKI_OK:wiki_write_page")
+                eph_tid = r_eph["thread_id"]
+                r_eph_fail = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "eph-ro", "thread_id": eph_tid, "cwd": str(real_proj), "context_profile": "project", "sandbox": "read-only", "enable_iwiki": True},
+                )
+                self.assertEqual(r_eph_fail["status"], "failed", r_eph_fail)
+                self.assertEqual(r_eph_fail["error"]["code"], "ephemeral_thread_config_immutable")
+                # Ephemeral thread must still be alive when resumed with matching config
+                _next_call("mcp__iwiki_local", "wiki_write_page")
+                r_eph_same = await handle_icodex_run(
+                    real_ctx,
+                    {"prompt": "eph-ww-2", "thread_id": eph_tid, "cwd": str(real_proj), "context_profile": "project", "sandbox": "workspace-write", "enable_iwiki": True},
+                )
+                self.assertEqual(r_eph_same["status"], "completed")
+                self.assertEqual(_last_output(), "IWIKI_OK:wiki_write_page")
+
+                # 3c. Verify managed prepare_project_home read-only baseline works directly with plain
+                #     thread/start (no config overrides, simulating lib/profile/runner.py)
+                runner_proc = AppServerProcess(
+                    [str(real_codex), "--dangerously-bypass-hook-trust", "app-server", "--stdio"],
+                    cwd=probe_root,
+                    env=dict(iwiki_env, CODEX_HOME=str(managed_home)),
+                )
+                await runner_proc.start(init_timeout=20.0)
+                try:
+                    th_r = await runner_proc.request(
+                        "thread/start",
+                        {"cwd": str(probe_root), "model": "mock-model"},
+                        timeout=20.0,
+                    )
+                    tid_r = th_r["thread"]["id"]
+                    for tool_name, expect_ok in (("wiki_bind", True), ("wiki_write_page", False)):
+                        _next_call("mcp__iwiki", tool_name)
+                        col_r = TurnCollector(thread_id=tid_r)
+                        runner_proc.attach_collector(tid_r, col_r)
+                        try:
+                            await runner_proc.request(
+                                "turn/start",
+                                {"threadId": tid_r, "input": [{"type": "text", "text": "go"}], "cwd": str(probe_root)},
+                                timeout=20.0,
+                            )
+                            await asyncio.wait_for(col_r.done.wait(), timeout=20.0)
+                        finally:
+                            runner_proc.detach_collector(tid_r, col_r)
+                        if expect_ok:
+                            self.assertEqual(_last_output(), f"IWIKI_OK:{tool_name}")
+                        else:
+                            self.assertIn("requires approval", _last_output())
+                finally:
+                    await runner_proc.close()
+            finally:
+                await real_pool.close_all()
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            shutil.rmtree(probe_root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

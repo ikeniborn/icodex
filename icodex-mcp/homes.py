@@ -54,22 +54,38 @@ IWIKI_ADMIN_PROMPT_TOOLS = (
 )
 
 
-def build_iwiki_approval_config(sandbox_mode: str) -> dict[str, Any]:
+def _format_toml_key_segment(name: str) -> str:
+    return name if re.match(r"^[A-Za-z0-9_-]+$", name) else toml_lite.format_toml_value(name)
+
+
+def build_iwiki_approval_config(
+    sandbox_mode: str,
+    *,
+    existing_tools: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build per-thread Codex MCP approval config for an explicitly enabled iwiki server.
 
     Under `approvalPolicy="never"`, codex-cli 0.176+ rejects unannotated MCP tools
     unless their effective approval mode is `"approve"`.
     - `sandbox="read-only"`: keeps `default_tools_approval_mode="auto"` (fail-closed for
-      mutating/unknown unannotated tools) and explicitly approves only read-only + session-bind
-      tools while keeping domain-grant admin mutations forced to `"prompt"`.
+      mutating/unknown unannotated tools), explicitly approves only read-only + session-bind
+      tools, clamps any non-read-only tool already present in `config.toml` to `"prompt"`
+      (preventing `config.toml` deep-merge bypasses), and forces domain-grant admin mutations
+      to `"prompt"`.
     - `sandbox in ("workspace-write", "danger-full-access")`: sets
       `default_tools_approval_mode="approve"` so wiki read/write/index tools execute cleanly
       while keeping high-privilege domain-grant admin tools forced to `"prompt"`.
     """
     if sandbox_mode == "read-only":
+        read_only_set = frozenset(IWIKI_READ_ONLY_TOOLS)
         tools_cfg: dict[str, dict[str, str]] = {
             name: {"approval_mode": "approve"} for name in IWIKI_READ_ONLY_TOOLS
         }
+        if isinstance(existing_tools, Mapping):
+            for raw_tool in existing_tools:
+                tname = str(raw_tool)
+                if tname and tname not in read_only_set:
+                    tools_cfg[tname] = {"approval_mode": "prompt"}
         for admin_tool in IWIKI_ADMIN_PROMPT_TOOLS:
             tools_cfg[admin_tool] = {"approval_mode": "prompt"}
         return {
@@ -82,27 +98,49 @@ def build_iwiki_approval_config(sandbox_mode: str) -> dict[str, Any]:
     }
 
 
-def build_iwiki_approval_cli_overrides(server_key: str, sandbox_mode: str) -> list[str]:
-    """Return `-c key=val` overrides mirroring `build_iwiki_approval_config` for `codex exec`."""
-    cfg = build_iwiki_approval_config(sandbox_mode)
-    args: list[str] = [
-        "-c",
-        (
-            f"mcp_servers.{server_key}.default_tools_approval_mode="
-            f"{toml_lite.format_toml_value(cfg['default_tools_approval_mode'])}"
-        ),
-    ]
-    for tool_name, tcfg in cfg["tools"].items():
+def format_mcp_approval_cli_overrides(server_key: str, cfg: Mapping[str, Any]) -> list[str]:
+    """Serialize `default_tools_approval_mode` and `tools.*.approval_mode` into `-c` flags."""
+    args: list[str] = []
+    default_mode = cfg.get("default_tools_approval_mode")
+    if isinstance(default_mode, str) and default_mode:
         args.extend(
             [
                 "-c",
                 (
-                    f"mcp_servers.{server_key}.tools.{tool_name}.approval_mode="
-                    f"{toml_lite.format_toml_value(tcfg['approval_mode'])}"
+                    f"mcp_servers.{server_key}.default_tools_approval_mode="
+                    f"{toml_lite.format_toml_value(default_mode)}"
                 ),
             ]
         )
+    tools_map = cfg.get("tools")
+    if isinstance(tools_map, Mapping):
+        for tool_name, tcfg in tools_map.items():
+            if not isinstance(tcfg, Mapping):
+                continue
+            mode = tcfg.get("approval_mode")
+            if isinstance(mode, str) and mode:
+                tkey = _format_toml_key_segment(str(tool_name))
+                args.extend(
+                    [
+                        "-c",
+                        (
+                            f"mcp_servers.{server_key}.tools.{tkey}.approval_mode="
+                            f"{toml_lite.format_toml_value(mode)}"
+                        ),
+                    ]
+                )
     return args
+
+
+def build_iwiki_approval_cli_overrides(
+    server_key: str,
+    sandbox_mode: str,
+    *,
+    existing_tools: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Return `-c key=val` overrides mirroring `build_iwiki_approval_config` for `codex exec`."""
+    cfg = build_iwiki_approval_config(sandbox_mode, existing_tools=existing_tools)
+    return format_mcp_approval_cli_overrides(server_key, cfg)
 
 _IWIKI_REGION_START = "# icodex:iwiki:start"
 _IWIKI_REGION_END = "# icodex:iwiki:end"
@@ -221,6 +259,7 @@ class SearchPolicy:
         mcp_entry = None
         if self.mode == "framework" and self.framework_command:
             mcp_entry = {
+                "enabled": True,
                 "command": self.framework_command,
                 "env_vars": ["FRAMEWORK_WEBSEARCH_URL", "FRAMEWORK_WEBSEARCH_TOKEN"],
                 "default_tools_approval_mode": "approve",
@@ -235,6 +274,8 @@ class SearchPolicy:
         if self.mode == "framework" and self.framework_command:
             args.extend(
                 [
+                    "-c",
+                    "mcp_servers.framework-search.enabled=true",
                     "-c",
                     f"mcp_servers.framework-search.command={toml_lite.format_toml_value(self.framework_command)}",
                     "-c",
@@ -458,6 +499,24 @@ def _strip_existing_iwiki_wiring(text: str) -> str:
     return "\n".join(out) + ("\n" if out else "")
 
 
+def _render_iwiki_readonly_approval_toml(server_name: str) -> list[str]:
+    """Render safe read-only MCP approval baseline for managed project-home iwiki blocks.
+
+    Ensures headless runners that inherit config.toml directly (such as icodex_run_task /
+    icodex_orchestrate under approval_policy="never", sandbox_mode="read-only") can call
+    read-only iwiki tools while keeping mutating and admin tools fail-closed.
+    """
+    cfg = build_iwiki_approval_config("read-only")
+    lines = [
+        f'default_tools_approval_mode = {toml_lite.format_toml_value(cfg["default_tools_approval_mode"])}'
+    ]
+    for tool_name, tcfg in cfg["tools"].items():
+        tkey = _format_toml_key_segment(tool_name)
+        lines.append(f"[mcp_servers.{server_name}.tools.{tkey}]")
+        lines.append(f'approval_mode = {toml_lite.format_toml_value(tcfg["approval_mode"])}')
+    return lines
+
+
 def _render_iwiki_wiring(
     project_root: Path,
     env: Mapping[str, str],
@@ -474,6 +533,7 @@ def _render_iwiki_wiring(
             "[mcp_servers.iwiki-remote]",
             f"url = {toml_lite.format_toml_value(remote_url)}",
             'bearer_token_env_var = "IWIKI_REMOTE_TOKEN"',
+            *_render_iwiki_readonly_approval_toml("iwiki-remote"),
         ]
 
     cmd = env.get("ICODEX_IWIKI_COMMAND") or shutil.which("iwiki-mcp", path=env.get("PATH")) or ""
@@ -493,10 +553,12 @@ def _render_iwiki_wiring(
     local_lines: list[str] = []
     if local_ready:
         server_name = "iwiki-local" if remote_lines else "iwiki"
+        ro_lines = _render_iwiki_readonly_approval_toml(server_name)
         local_lines = [
             f"[mcp_servers.{server_name}]",
             f"command = {toml_lite.format_toml_value(cmd)}",
             f"env_vars = {toml_lite.format_toml_value(list(_IWIKI_ENV_VARS))}",
+            ro_lines[0],
             f"[mcp_servers.{server_name}.env]",
         ]
         if base_dir:
@@ -507,6 +569,7 @@ def _render_iwiki_wiring(
             val = env.get(f"ICODEX_IWIKI_{name}")
             if val:
                 local_lines.append(f"IWIKI_{name} = {toml_lite.format_toml_value(val)}")
+        local_lines.extend(ro_lines[1:])
 
     blocks: list[str] = []
     if remote_lines:

@@ -18,14 +18,14 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from version import __version__
-from app_server_client import AppServerError, AppServerPool, TurnCollector
+from app_server_client import AppServerError, AppServerPool, AppServerProcess, TurnCollector
 from homes import (
     IWIKI_SERVER_NAMES,
     SEARCH_MODES,
     WEB_SEARCH_MODES,
     SearchPolicy,
-    build_iwiki_approval_cli_overrides,
     build_iwiki_approval_config,
+    format_mcp_approval_cli_overrides,
     iwiki_config_summary,
     list_router_presets,
     prepare_minimal_home,
@@ -564,6 +564,7 @@ def _collect_nested_mcp_overrides(
     sandbox_mode: str = "read-only",
     disable_nested_mcp: bool = True,
     enable_iwiki: bool | None = None,
+    allow_framework_search: bool = False,
 ) -> dict[str, dict[str, Any]]:
     config_file = codex_home / "config.toml"
     overrides: dict[str, dict[str, Any]] = {}
@@ -580,16 +581,27 @@ def _collect_nested_mcp_overrides(
         name = str(raw_name)
         is_iwiki = name in IWIKI_SERVER_NAMES
         config_disabled = isinstance(raw_cfg, dict) and raw_cfg.get("enabled") is False
+        existing_tools = (
+            raw_cfg.get("tools")
+            if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("tools"), dict)
+            else None
+        )
         if is_iwiki:
             if enable_iwiki is True:
-                entry = build_iwiki_approval_config(sandbox_mode)
+                entry = build_iwiki_approval_config(sandbox_mode, existing_tools=existing_tools)
                 if config_disabled:
                     entry["enabled"] = True
                 overrides[name] = entry
             elif enable_iwiki is False or disable_nested_mcp:
                 overrides[name] = {"enabled": False}
             elif not config_disabled:
-                overrides[name] = build_iwiki_approval_config(sandbox_mode)
+                overrides[name] = build_iwiki_approval_config(sandbox_mode, existing_tools=existing_tools)
+            continue
+        if name == "framework-search" and allow_framework_search:
+            if existing_tools:
+                overrides[name] = {
+                    "tools": {str(t): {"approval_mode": "approve"} for t in existing_tools if str(t)}
+                }
             continue
         if disable_nested_mcp:
             overrides[name] = {"enabled": False}
@@ -629,12 +641,14 @@ def _build_thread_config(
     if pii_url and "model_providers" not in cfg:
         cfg["openai_base_url"] = pii_url
     mcp_cfg: dict[str, Any] = {}
+    allow_fw = search_policy is not None and search_policy.mode == "framework"
     if profile == "project":
         nested = _collect_nested_mcp_overrides(
             codex_home,
             sandbox_mode=sandbox_mode,
             disable_nested_mcp=disable_nested_mcp,
             enable_iwiki=enable_iwiki,
+            allow_framework_search=allow_fw,
         )
         if nested:
             mcp_cfg.update(nested)
@@ -642,10 +656,87 @@ def _build_thread_config(
         top_patch, framework_mcp = search_policy.to_thread_config_patch()
         cfg.update(top_patch)
         if framework_mcp is not None:
-            mcp_cfg["framework-search"] = framework_mcp
+            merged_fw = dict(framework_mcp)
+            existing_fw_override = mcp_cfg.get("framework-search")
+            if isinstance(existing_fw_override, dict) and isinstance(existing_fw_override.get("tools"), dict):
+                merged_fw["tools"] = existing_fw_override["tools"]
+            mcp_cfg["framework-search"] = merged_fw
     if mcp_cfg:
         cfg["mcp_servers"] = mcp_cfg
     return cfg
+
+
+def _thread_state_fingerprint(
+    *,
+    sandbox_mode: str,
+    model: str | None,
+    model_provider: str | None,
+    thread_config: dict[str, Any],
+    developer_instructions: str | None,
+) -> str:
+    payload = {
+        "sandbox": sandbox_mode,
+        "model": model,
+        "model_provider": model_provider,
+        "config": thread_config,
+        "developer_instructions": developer_instructions,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+async def _resume_thread_with_config(
+    proc: AppServerProcess,
+    thread_id: str,
+    resume_params: dict[str, Any],
+    *,
+    state_fingerprint: str,
+) -> dict[str, Any]:
+    """Resume a thread, unloading persistent in-memory state first when config changed.
+
+    In codex-cli 0.176+, calling `thread/resume` on an already-loaded thread ignores
+    per-thread `config` overrides (including `mcp_servers` enablement and tool approval
+    modes). Unsubscribing first forces `thread/resume` to reload the rollout with the new
+    `config` applied. Ephemeral threads have no rollout on disk, so changing sandbox/MCP
+    config on an ephemeral thread fails closed rather than silently reusing stale permissions
+    or destroying the thread.
+    """
+    prior = proc.get_thread_state(thread_id)
+    if prior is not None:
+        prior_fp, is_ephemeral = prior
+        if prior_fp != state_fingerprint:
+            if is_ephemeral:
+                raise PolicyError(
+                    "ephemeral_thread_config_immutable",
+                    (
+                        f"Cannot change sandbox, model, or MCP config when resuming ephemeral "
+                        f"thread '{thread_id}'; use a persistent thread (ephemeral=false) or "
+                        f"fork with fork_from_thread_id"
+                    ),
+                )
+            try:
+                await proc.request("thread/unsubscribe", {"threadId": thread_id}, timeout=15.0)
+            except AppServerError as exc:
+                if exc.rpc_code != -32601:
+                    raise
+            proc.forget_thread_state(thread_id)
+        elif is_ephemeral:
+            # Ephemeral threads live only in memory (no rollout on disk), so codex-cli rejects
+            # `thread/resume` with "no rollout found"; reuse the already-loaded session directly.
+            return {"thread": {"id": thread_id, "ephemeral": True}}
+    thread_resp = await proc.request("thread/resume", resume_params, timeout=30.0)
+    thread_obj = thread_resp.get("thread")
+    active_tid = (
+        thread_obj.get("id")
+        if isinstance(thread_obj, dict) and isinstance(thread_obj.get("id"), str)
+        else thread_id
+    )
+    resumed_ephemeral = (
+        bool(thread_obj.get("ephemeral", prior[1] if prior is not None else False))
+        if isinstance(thread_obj, dict)
+        else (prior[1] if prior is not None else False)
+    )
+    proc.record_thread_state(active_tid, state_fingerprint, ephemeral=resumed_ephemeral)
+    return thread_resp
 
 
 def _create_git_worktree(cwd: Path, branch: str | None, allowed_roots: tuple[Path, ...]) -> tuple[Path, Path, str]:
@@ -766,26 +857,57 @@ async def _run_via_app_server(
     if developer_instructions:
         common_thread_params["developerInstructions"] = developer_instructions
 
+    state_fp = _thread_state_fingerprint(
+        sandbox_mode=sandbox_mode,
+        model=model,
+        model_provider=model_provider,
+        thread_config=thread_config,
+        developer_instructions=developer_instructions,
+    )
+
     if fork_from_thread_id:
         fork_params = dict(common_thread_params)
         fork_params["threadId"] = fork_from_thread_id
         if ephemeral:
             fork_params["ephemeral"] = True
         thread_resp = await proc.request("thread/fork", fork_params, timeout=30.0)
+        thread_obj = thread_resp.get("thread")
+        forked_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
+        if isinstance(forked_id, str) and forked_id:
+            forked_ephemeral = (
+                bool(thread_obj.get("ephemeral", ephemeral))
+                if isinstance(thread_obj, dict)
+                else ephemeral
+            )
+            proc.record_thread_state(forked_id, state_fp, ephemeral=forked_ephemeral)
     elif thread_id:
-        if ctx.pool.has_active_thread(thread_id):
+        if ctx.pool.has_active_thread(thread_id) or proc.has_active_collector(thread_id):
             raise PolicyError(
                 "thread_busy",
                 f"Thread '{thread_id}' already has an active turn in progress",
             )
         resume_params = dict(common_thread_params)
         resume_params["threadId"] = thread_id
-        thread_resp = await proc.request("thread/resume", resume_params, timeout=30.0)
+        thread_resp = await _resume_thread_with_config(
+            proc,
+            thread_id,
+            resume_params,
+            state_fingerprint=state_fp,
+        )
     else:
         start_params = dict(common_thread_params)
         if ephemeral:
             start_params["ephemeral"] = True
         thread_resp = await proc.request("thread/start", start_params, timeout=30.0)
+        thread_obj = thread_resp.get("thread")
+        started_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
+        if isinstance(started_id, str) and started_id:
+            started_ephemeral = (
+                bool(thread_obj.get("ephemeral", ephemeral))
+                if isinstance(thread_obj, dict)
+                else ephemeral
+            )
+            proc.record_thread_state(started_id, state_fp, ephemeral=started_ephemeral)
 
     thread_obj = thread_resp.get("thread")
     active_thread_id = (
@@ -969,6 +1091,7 @@ async def _run_via_exec_fallback(
             sandbox_mode=sandbox_mode,
             disable_nested_mcp=disable_nested_mcp,
             enable_iwiki=enable_iwiki,
+            allow_framework_search=(search_policy.mode == "framework"),
         ).items():
             key = mcp_name if re.match(r"^[A-Za-z0-9_-]+$", mcp_name) else toml_lite.format_toml_value(mcp_name)
             if mcp_cfg.get("enabled") is False:
@@ -976,8 +1099,7 @@ async def _run_via_exec_fallback(
             else:
                 if mcp_cfg.get("enabled") is True:
                     cmd.extend(["-c", f"mcp_servers.{key}.enabled=true"])
-                if "default_tools_approval_mode" in mcp_cfg:
-                    cmd.extend(build_iwiki_approval_cli_overrides(key, sandbox_mode))
+                cmd.extend(format_mcp_approval_cli_overrides(key, mcp_cfg))
     # Apply router preset & search policy overrides before explicit model/effort flags
     cmd.extend(preset_cli_overrides)
     cmd.extend(search_policy.to_cli_overrides())
@@ -1444,6 +1566,13 @@ async def handle_icodex_review(
         extra_env = _build_child_extra_env(ctx, profile=profile, search_policy=search_policy)
         proc = await ctx.pool.acquire(codex_home, cwd, ctx.base_env, extra_env)
         base_thread_id = args.get("thread_id")
+        state_fp = _thread_state_fingerprint(
+            sandbox_mode=sandbox_mode,
+            model=effective_model,
+            model_provider=effective_provider,
+            thread_config=thread_config,
+            developer_instructions=None,
+        )
         if not isinstance(base_thread_id, str) or not base_thread_id:
             start_params: dict[str, Any] = {
                 "cwd": str(cwd),
@@ -1462,6 +1591,8 @@ async def handle_icodex_review(
             base_thread_id = tobj.get("id") if isinstance(tobj, dict) else None
             if not isinstance(base_thread_id, str) or not base_thread_id:
                 raise AppServerError("thread/start did not return thread.id for review")
+            started_ephemeral = bool(tobj.get("ephemeral", True)) if isinstance(tobj, dict) else True
+            proc.record_thread_state(base_thread_id, state_fp, ephemeral=started_ephemeral)
         else:
             if ctx.pool.has_active_thread(base_thread_id) or proc.has_active_collector(base_thread_id):
                 raise PolicyError(
@@ -1469,6 +1600,24 @@ async def handle_icodex_review(
                     f"Thread '{base_thread_id}' already has an active turn in progress",
                 )
             proc.clear_early_events(base_thread_id)
+            resume_params: dict[str, Any] = {
+                "threadId": base_thread_id,
+                "cwd": str(cwd),
+                "approvalPolicy": "never",
+                "sandbox": sandbox_mode,
+            }
+            if effective_model:
+                resume_params["model"] = effective_model
+            if effective_provider:
+                resume_params["modelProvider"] = effective_provider
+            if thread_config:
+                resume_params["config"] = thread_config
+            await _resume_thread_with_config(
+                proc,
+                base_thread_id,
+                resume_params,
+                state_fingerprint=state_fp,
+            )
 
         review_resp = await proc.request(
             "review/start",
@@ -1860,6 +2009,7 @@ async def handle_icodex_threads(
                 f"Cannot delete thread '{thread_id}' while an active turn is in progress",
             )
         resp = await proc.request("thread/delete", {"threadId": thread_id}, timeout=30.0)
+        proc.forget_thread_state(thread_id)
         return {"action": "delete", "context_profile": profile, "thread_id": thread_id, "deleted": True, "result": resp}
 
     if ctx.pool.has_active_thread(thread_id) or proc.has_active_collector(thread_id):
@@ -1868,6 +2018,7 @@ async def handle_icodex_threads(
             f"Cannot archive thread '{thread_id}' while an active turn is in progress",
         )
     resp = await proc.request("thread/archive", {"threadId": thread_id}, timeout=30.0)
+    proc.forget_thread_state(thread_id)
     return {"action": "archive", "context_profile": profile, "thread_id": thread_id, "result": resp}
 
 

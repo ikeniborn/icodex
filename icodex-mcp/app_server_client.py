@@ -290,6 +290,7 @@ class AppServerProcess:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._collectors: dict[str, TurnCollector] = {}
         self._early_events: dict[str, collections.deque[tuple[str, dict[str, Any]]]] = {}
+        self._thread_states: dict[str, tuple[str, bool]] = {}
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
         self._closed = False
         self.initialized = False
@@ -523,10 +524,22 @@ class AppServerProcess:
                 }
                 collector.done.set()
 
+    def record_thread_state(
+        self, thread_id: str, config_fingerprint: str, *, ephemeral: bool
+    ) -> None:
+        self._thread_states[thread_id] = (config_fingerprint, ephemeral)
+
+    def get_thread_state(self, thread_id: str) -> tuple[str, bool] | None:
+        return self._thread_states.get(thread_id)
+
+    def forget_thread_state(self, thread_id: str) -> None:
+        self._thread_states.pop(thread_id, None)
+
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._thread_states.clear()
         proc = self._process
         if proc is not None:
             if proc.stdin is not None and not proc.stdin.is_closing():
