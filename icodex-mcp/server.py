@@ -12,25 +12,26 @@ import signal
 import sys
 from pathlib import Path
 
-# Support direct execution (`python3 lib/mcp/server.py`) by adding repo root to sys.path
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+# Support direct execution (`python3 icodex-mcp/server.py`) by adding icodex-mcp/ to sys.path
+_MCP_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _MCP_DIR.parent
+if str(_MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(_MCP_DIR))
 
-from lib.mcp import __version__
-from lib.mcp.app_server_client import AppServerPool
-from lib.mcp.jobs import JobManager
-from lib.mcp.protocol import MCPProtocol
-from lib.mcp.security import (
+from icodex_mcp import __version__
+from icodex_mcp.app_server_client import AppServerPool
+from icodex_mcp.jobs import JobManager
+from icodex_mcp.protocol import MCPProtocol
+from icodex_mcp.security import (
     CONTEXT_PROFILES,
     SANDBOX_MODES,
     SecurityConfig,
     is_loopback_host,
     parse_allowed_roots,
 )
-from lib.mcp.tools import RuntimeContext
-from lib.mcp.transport_http import StreamableHttpTransport
-from lib.mcp.transport_stdio import StdioTransport
+from icodex_mcp.tools import RuntimeContext
+from icodex_mcp.transport_http import StreamableHttpTransport
+from icodex_mcp.transport_stdio import StdioTransport
 
 
 def _env_int(name: str, default: int) -> int:

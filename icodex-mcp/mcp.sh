@@ -49,9 +49,9 @@ _mcp_server_signal() {
 
 run_mcp_server_quick() {
   if { : >&3; } 2>/dev/null; then
-    exec python3 "$ICODEX_ROOT/lib/mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"} >&3 3>&-
+    exec python3 "$ICODEX_ROOT/icodex-mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"} >&3 3>&-
   else
-    exec python3 "$ICODEX_ROOT/lib/mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"}
+    exec python3 "$ICODEX_ROOT/icodex-mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"}
   fi
 }
 
@@ -113,9 +113,9 @@ run_mcp_server() {
 
   if (( rc == 0 )); then
     if { : >&3; } 2>/dev/null; then
-      python3 "$ICODEX_ROOT/lib/mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"} <&0 >&3 3>&- &
+      python3 "$ICODEX_ROOT/icodex-mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"} <&0 >&3 3>&- &
     else
-      python3 "$ICODEX_ROOT/lib/mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"} <&0 &
+      python3 "$ICODEX_ROOT/icodex-mcp/server.py" ${ICODEX_MCP_ARGS[@]+"${ICODEX_MCP_ARGS[@]}"} <&0 &
     fi
     child_pid="$!"
     wait "$child_pid" || rc=$?

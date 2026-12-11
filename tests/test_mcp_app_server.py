@@ -15,15 +15,17 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+MCP_DIR = REPO_ROOT / "icodex-mcp"
+for _p in (str(MCP_DIR), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from lib.mcp.app_server_client import AppServerPool, AppServerProcess, TurnCollector
-from lib.mcp.homes import prepare_minimal_home, prepare_project_home, resolve_router_preset
-from lib.mcp.jobs import JobManager
-from lib.mcp.protocol import MCPProtocol
-from lib.mcp.security import PolicyError, SecurityConfig
-from lib.mcp.tools import RuntimeContext
+from icodex_mcp.app_server_client import AppServerPool, AppServerProcess, TurnCollector
+from icodex_mcp.homes import prepare_minimal_home, prepare_project_home, resolve_router_preset
+from icodex_mcp.jobs import JobManager
+from icodex_mcp.protocol import MCPProtocol
+from icodex_mcp.security import PolicyError, SecurityConfig
+from icodex_mcp.tools import RuntimeContext
 
 MOCK_CODEX_SCRIPT = r'''#!/usr/bin/env python3
 """Deterministic mock codex binary supporting --version, exec --json, and app-server --stdio."""

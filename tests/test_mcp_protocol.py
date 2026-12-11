@@ -16,16 +16,18 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+MCP_DIR = REPO_ROOT / "icodex-mcp"
+for _p in (str(MCP_DIR), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from lib.mcp import toml_lite
-from lib.mcp.app_server_client import AppServerPool
-from lib.mcp.jobs import JobManager
-from lib.mcp.protocol import MCPProtocol
-from lib.mcp.security import SecurityConfig
-from lib.mcp.tools import RuntimeContext, get_tool_definitions
-from lib.mcp.transport_http import StreamableHttpTransport
+from icodex_mcp import toml_lite
+from icodex_mcp.app_server_client import AppServerPool
+from icodex_mcp.jobs import JobManager
+from icodex_mcp.protocol import MCPProtocol
+from icodex_mcp.security import SecurityConfig
+from icodex_mcp.tools import RuntimeContext, get_tool_definitions
+from icodex_mcp.transport_http import StreamableHttpTransport
 
 
 class TestSchemaAndStdlibInvariants(unittest.TestCase):
@@ -60,8 +62,10 @@ class TestSchemaAndStdlibInvariants(unittest.TestCase):
                 self.assertIn(req, schema["properties"], f"{tool['name']} required {req} missing from properties")
 
     def test_no_tomllib_or_third_party_imports(self) -> None:
-        mcp_dir = REPO_ROOT / "lib" / "mcp"
-        for py_file in sorted(mcp_dir.glob("*.py")):
+        mcp_dir = REPO_ROOT / "icodex-mcp"
+        py_files = sorted(mcp_dir.rglob("*.py"))
+        self.assertGreater(len(py_files), 0)
+        for py_file in py_files:
             text = py_file.read_text(encoding="utf-8")
             self.assertIsNone(
                 re.search(r"^\s*(?:import|from)\s+tomllib\b", text, re.MULTILINE),
@@ -518,7 +522,7 @@ class TestStreamableHttpTransport(unittest.IsolatedAsyncioTestCase):
 
 class TestStdioResilienceAndPiiIsolation(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_oversized_line_returns_error_and_recovers(self) -> None:
-        from lib.mcp.transport_stdio import StdioTransport
+        from icodex_mcp.transport_stdio import StdioTransport
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -601,7 +605,7 @@ class TestStdioResilienceAndPiiIsolation(unittest.IsolatedAsyncioTestCase):
                 f'source "$ICODEX_ROOT/lib/config/env.sh"\n'
                 f'source "$ICODEX_ROOT/lib/pii-proxy/detect.sh"\n'
                 f'source "$ICODEX_ROOT/lib/launcher/launch.sh"\n'
-                f'source "$ICODEX_ROOT/lib/mcp/mcp.sh"\n'
+                f'source "$ICODEX_ROOT/icodex-mcp/mcp.sh"\n'
                 f'ICODEX_PII_PROXY_VENV="{base / "venv"}"\n'
                 f'ICODEX_PII_PROXY_SERVER_SCRIPT="{fake_pii}"\n'
                 f'ICODEX_USE_PII_PROXY_FLAG=1\n'

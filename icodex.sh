@@ -18,10 +18,12 @@ for m in core/logging core/init core/validation command/args command/router sear
          config/isolated config/permissions config/sandbox config/env config/ca_trust proxy/proxy proxy/stunnel symlink/symlink \
          plugin/superpowers plugin/loen caveman/caveman idd/idd iwiki/iwiki profile/wiring profile/profile \
          pii-proxy/detect pii-proxy/install pii-proxy/status \
-         telemetry/telemetry telemetry/otel telemetry/langfuse launcher/launch mcp/mcp; do
+         telemetry/telemetry telemetry/otel telemetry/langfuse launcher/launch; do
   # shellcheck source=/dev/null
   source "$ICODEX_ROOT/lib/$m.sh"
 done
+# shellcheck source=/dev/null
+source "$ICODEX_ROOT/icodex-mcp/mcp.sh"
 
 main() {
   # Precedence: built-in defaults < .codex_config (ICODEX_*) < CLI flags.
