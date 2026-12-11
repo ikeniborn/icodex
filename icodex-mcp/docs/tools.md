@@ -44,7 +44,7 @@
 - `worktree_branch` (`string`) — имя ветки для создаваемого worktree.
 - `keep_worktree` (`boolean`) — оставить worktree на диске после завершения для последующей проверки/мерджа.
 - `disable_nested_mcp` (`boolean`) — отключить вложенные MCP-серверы в профиле `project` (по умолчанию `true`).
-- `enable_iwiki` (`boolean`) — явно включить или отключить `iwiki` MCP-серверы (`iwiki-remote`, `iwiki-local`, `iwiki`) в профиле `project` (в профиле `minimal` передача `enable_iwiki: true` отклоняется).
+- `enable_iwiki` (`boolean`) — явно включить или отключить `iwiki` MCP-серверы (`iwiki-remote`, `iwiki-local`, `iwiki`) в профиле `project` (в профиле `minimal` передача `enable_iwiki: true` отклоняется). При `sandbox="read-only"` под `approvalPolicy="never"` разрешаются только read-only инструменты `iwiki` и `wiki_bind` (мутации страниц остаются заблокированы); при `sandbox="workspace-write"`/`"danger-full-access"` разрешаются также операции записи/индексации, при этом `wiki_set_domain_grant` и `wiki_revoke_domain_grant` всегда остаются заблокированы (`"prompt"`).
 - `search_mode` (`"inherit" | "native" | "framework" | "disabled"`) — переопределение политики веб-поиска (имеет приоритет над пресетом `router.toml` и `ICODEX_*_SEARCH_MODE`).
 - `web_search` (`"live" | "cached" | "disabled"`) — прямое переопределение нативного Codex `web_search`.
 - `images` (`string[]`) — локальные пути к изображениям (проверяются с разрешением симлинков по `--allowed-root`, передаются как `localImage` в `app-server` или `--image` в `exec`) либо `http(s)://` / `data:image/...` URL (только в `app-server`).

@@ -29,6 +29,80 @@ _TEMPLATE_MANAGED_KEYS = ("model", "model_provider", "model_reasoning_effort", "
 SEARCH_MODES = ("inherit", "native", "framework", "disabled")
 WEB_SEARCH_MODES = ("live", "cached", "disabled")
 IWIKI_SERVER_NAMES = frozenset({"iwiki", "iwiki-local", "iwiki-remote"})
+IWIKI_READ_ONLY_TOOLS = (
+    "wiki_bind",
+    "wiki_status",
+    "wiki_list_domains",
+    "wiki_list_pages",
+    "wiki_read_page",
+    "wiki_search",
+    "wiki_related",
+    "wiki_lint",
+    "wiki_spec_search",
+    "wiki_spec_context",
+    "wiki_spec_resolve",
+    "wiki_code_status",
+    "wiki_code_search",
+    "wiki_code_context",
+    "wiki_list_domain_grants",
+    "wiki_code_publish_inspect",
+    "wiki_remediation_plan",
+)
+IWIKI_ADMIN_PROMPT_TOOLS = (
+    "wiki_set_domain_grant",
+    "wiki_revoke_domain_grant",
+)
+
+
+def build_iwiki_approval_config(sandbox_mode: str) -> dict[str, Any]:
+    """Build per-thread Codex MCP approval config for an explicitly enabled iwiki server.
+
+    Under `approvalPolicy="never"`, codex-cli 0.176+ rejects unannotated MCP tools
+    unless their effective approval mode is `"approve"`.
+    - `sandbox="read-only"`: keeps `default_tools_approval_mode="auto"` (fail-closed for
+      mutating/unknown unannotated tools) and explicitly approves only read-only + session-bind
+      tools while keeping domain-grant admin mutations forced to `"prompt"`.
+    - `sandbox in ("workspace-write", "danger-full-access")`: sets
+      `default_tools_approval_mode="approve"` so wiki read/write/index tools execute cleanly
+      while keeping high-privilege domain-grant admin tools forced to `"prompt"`.
+    """
+    if sandbox_mode == "read-only":
+        tools_cfg: dict[str, dict[str, str]] = {
+            name: {"approval_mode": "approve"} for name in IWIKI_READ_ONLY_TOOLS
+        }
+        for admin_tool in IWIKI_ADMIN_PROMPT_TOOLS:
+            tools_cfg[admin_tool] = {"approval_mode": "prompt"}
+        return {
+            "default_tools_approval_mode": "auto",
+            "tools": tools_cfg,
+        }
+    return {
+        "default_tools_approval_mode": "approve",
+        "tools": {admin_tool: {"approval_mode": "prompt"} for admin_tool in IWIKI_ADMIN_PROMPT_TOOLS},
+    }
+
+
+def build_iwiki_approval_cli_overrides(server_key: str, sandbox_mode: str) -> list[str]:
+    """Return `-c key=val` overrides mirroring `build_iwiki_approval_config` for `codex exec`."""
+    cfg = build_iwiki_approval_config(sandbox_mode)
+    args: list[str] = [
+        "-c",
+        (
+            f"mcp_servers.{server_key}.default_tools_approval_mode="
+            f"{toml_lite.format_toml_value(cfg['default_tools_approval_mode'])}"
+        ),
+    ]
+    for tool_name, tcfg in cfg["tools"].items():
+        args.extend(
+            [
+                "-c",
+                (
+                    f"mcp_servers.{server_key}.tools.{tool_name}.approval_mode="
+                    f"{toml_lite.format_toml_value(tcfg['approval_mode'])}"
+                ),
+            ]
+        )
+    return args
 
 _IWIKI_REGION_START = "# icodex:iwiki:start"
 _IWIKI_REGION_END = "# icodex:iwiki:end"
@@ -149,6 +223,7 @@ class SearchPolicy:
             mcp_entry = {
                 "command": self.framework_command,
                 "env_vars": ["FRAMEWORK_WEBSEARCH_URL", "FRAMEWORK_WEBSEARCH_TOKEN"],
+                "default_tools_approval_mode": "approve",
             }
         return top, mcp_entry
 
@@ -164,6 +239,8 @@ class SearchPolicy:
                     f"mcp_servers.framework-search.command={toml_lite.format_toml_value(self.framework_command)}",
                     "-c",
                     'mcp_servers.framework-search.env_vars=["FRAMEWORK_WEBSEARCH_URL","FRAMEWORK_WEBSEARCH_TOKEN"]',
+                    "-c",
+                    'mcp_servers.framework-search.default_tools_approval_mode="approve"',
                 ]
             )
         return args

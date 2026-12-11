@@ -29,10 +29,13 @@
 - `item/tool/call` -> `{"contentItems": [], "success": false}`
 - `account/chatgptAuthTokens/refresh` -> ошибка `-32601` (без несанкционированного обновления токенов).
 
-### 5. Защита секретов и политика веб-поиска
+### 5. Защита секретов, политика веб-поиска и одобрение MCP-инструментов (`codex-cli 0.176+`)
 - `icodex_list_models` и `icodex_status` никогда не возвращают значения API-ключей, токенов роутера, `iwiki` или `framework-search` — только булевы флаги готовности и имена отсутствующих переменных `missing_env_keys`.
 - Секреты `ICODEX_IWIKI_*` и `ICODEX_SEARCH_API_ENV_KEY` (`FRAMEWORK_WEBSEARCH_TOKEN`) пробрасываются дочерним процессам строго через переменные окружения (`env_vars`), никогда не записываются в `config.toml` и маскируются в диагностике.
-- В режиме `search_mode="framework"` конечная точка `ICODEX_SEARCH_API_URL` строго валидируется (`https://<host>/v1/websearch` без userinfo/query/fragment), а конфликтующие настройки `framework-search` или `web_search` отклоняются fail-closed.
+- В режиме `search_mode="framework"` конечная точка `ICODEX_SEARCH_API_URL` строго валидируется (`https://<host>/v1/websearch` без userinfo/query/fragment), inline-серверу `[mcp_servers.framework-search]` назначается `default_tools_approval_mode="approve"` для headless-работы, а конфликтующие настройки `framework-search` или `web_search` отклоняются fail-closed.
+- Для явно включённых серверов `iwiki` (`enable_iwiki=true` или `disable_nested_mcp=false`) политики одобрения инструментов передаются строго на уровне треда/вызова без ослабления `approvalPolicy="never"` и без изменения fail-closed отклонения shell/file/patch/elicitation `ServerRequest`:
+  - `sandbox="read-only"`: `default_tools_approval_mode="auto"` + явный allowlist read-only инструментов и `wiki_bind` (`approval_mode="approve"`), мутации и неизвестные инструменты без `readOnlyHint=true` отклоняются Codex.
+  - `sandbox="workspace-write"` / `"danger-full-access"`: `default_tools_approval_mode="approve"`, но административные мутации грантов (`wiki_set_domain_grant`, `wiki_revoke_domain_grant`) принудительно остаются в `approval_mode="prompt"` (отклоняются в headless-режиме).
 
 ---
 

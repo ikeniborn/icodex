@@ -24,6 +24,8 @@ from homes import (
     SEARCH_MODES,
     WEB_SEARCH_MODES,
     SearchPolicy,
+    build_iwiki_approval_cli_overrides,
+    build_iwiki_approval_config,
     iwiki_config_summary,
     list_router_presets,
     prepare_minimal_home,
@@ -556,14 +558,15 @@ def _prepare_home(ctx: RuntimeContext, profile: str, cwd: Path) -> Path:
     raise PolicyError("invalid_context_profile", f"Unsupported context profile: {profile}")
 
 
-def _collect_nested_mcp_disable_overrides(
+def _collect_nested_mcp_overrides(
     codex_home: Path,
     *,
+    sandbox_mode: str = "read-only",
     disable_nested_mcp: bool = True,
     enable_iwiki: bool | None = None,
-) -> dict[str, dict[str, bool]]:
+) -> dict[str, dict[str, Any]]:
     config_file = codex_home / "config.toml"
-    overrides: dict[str, dict[str, bool]] = {}
+    overrides: dict[str, dict[str, Any]] = {}
     if not config_file.is_file():
         return overrides
     try:
@@ -573,13 +576,20 @@ def _collect_nested_mcp_disable_overrides(
     mcp_servers = parsed.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         return overrides
-    for raw_name in mcp_servers:
+    for raw_name, raw_cfg in mcp_servers.items():
         name = str(raw_name)
         is_iwiki = name in IWIKI_SERVER_NAMES
-        if is_iwiki and enable_iwiki is True:
-            continue
-        if is_iwiki and enable_iwiki is False:
-            overrides[name] = {"enabled": False}
+        config_disabled = isinstance(raw_cfg, dict) and raw_cfg.get("enabled") is False
+        if is_iwiki:
+            if enable_iwiki is True:
+                entry = build_iwiki_approval_config(sandbox_mode)
+                if config_disabled:
+                    entry["enabled"] = True
+                overrides[name] = entry
+            elif enable_iwiki is False or disable_nested_mcp:
+                overrides[name] = {"enabled": False}
+            elif not config_disabled:
+                overrides[name] = build_iwiki_approval_config(sandbox_mode)
             continue
         if disable_nested_mcp:
             overrides[name] = {"enabled": False}
@@ -605,6 +615,7 @@ def _build_thread_config(
     codex_home: Path,
     profile: str,
     *,
+    sandbox_mode: str = "read-only",
     preset_config: dict[str, Any] | None,
     disable_nested_mcp: bool,
     enable_iwiki: bool | None = None,
@@ -619,13 +630,14 @@ def _build_thread_config(
         cfg["openai_base_url"] = pii_url
     mcp_cfg: dict[str, Any] = {}
     if profile == "project":
-        disabled = _collect_nested_mcp_disable_overrides(
+        nested = _collect_nested_mcp_overrides(
             codex_home,
+            sandbox_mode=sandbox_mode,
             disable_nested_mcp=disable_nested_mcp,
             enable_iwiki=enable_iwiki,
         )
-        if disabled:
-            mcp_cfg.update(disabled)
+        if nested:
+            mcp_cfg.update(nested)
     if search_policy is not None:
         top_patch, framework_mcp = search_policy.to_thread_config_patch()
         cfg.update(top_patch)
@@ -952,13 +964,20 @@ async def _run_via_exec_fallback(
         if network_access:
             cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
     if profile == "project":
-        for mcp_name in _collect_nested_mcp_disable_overrides(
+        for mcp_name, mcp_cfg in _collect_nested_mcp_overrides(
             codex_home,
+            sandbox_mode=sandbox_mode,
             disable_nested_mcp=disable_nested_mcp,
             enable_iwiki=enable_iwiki,
-        ):
+        ).items():
             key = mcp_name if re.match(r"^[A-Za-z0-9_-]+$", mcp_name) else toml_lite.format_toml_value(mcp_name)
-            cmd.extend(["-c", f"mcp_servers.{key}.enabled=false"])
+            if mcp_cfg.get("enabled") is False:
+                cmd.extend(["-c", f"mcp_servers.{key}.enabled=false"])
+            else:
+                if mcp_cfg.get("enabled") is True:
+                    cmd.extend(["-c", f"mcp_servers.{key}.enabled=true"])
+                if "default_tools_approval_mode" in mcp_cfg:
+                    cmd.extend(build_iwiki_approval_cli_overrides(key, sandbox_mode))
     # Apply router preset & search policy overrides before explicit model/effort flags
     cmd.extend(preset_cli_overrides)
     cmd.extend(search_policy.to_cli_overrides())
@@ -1184,6 +1203,7 @@ async def handle_icodex_run(
             ctx,
             codex_home,
             profile,
+            sandbox_mode=sandbox_mode,
             preset_config=preset.to_thread_config() if preset else None,
             disable_nested_mcp=disable_nested_mcp,
             enable_iwiki=enable_iwiki,
@@ -1411,6 +1431,7 @@ async def handle_icodex_review(
         ctx,
         codex_home,
         profile,
+        sandbox_mode=sandbox_mode,
         preset_config=preset.to_thread_config() if preset else None,
         disable_nested_mcp=disable_nested_mcp,
         enable_iwiki=enable_iwiki,

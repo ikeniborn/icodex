@@ -925,15 +925,24 @@ class TestMcpAppServerIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(p_def["iwiki_remote_tok_set"])
         self.assertTrue(p_def["iwiki_llm_key_set"])
 
-        # 5. disable_nested_mcp=True + enable_iwiki=True keeps iwiki enabled while disabling other_mcp
+        # 5. disable_nested_mcp=True + enable_iwiki=True keeps iwiki enabled with read-only approval allowlist while disabling other_mcp
         sc_en, err_en = await self._call(
             "icodex_run",
             {"prompt": "p2", "cwd": str(iwiki_proj), "context_profile": "project", "disable_nested_mcp": True, "enable_iwiki": True},
         )
         self.assertFalse(err_en, sc_en)
         p_en = json.loads(sc_en["text"])
-        self.assertNotIn("iwiki-remote", p_en["config"]["mcp_servers"])
-        self.assertNotIn("iwiki-local", p_en["config"]["mcp_servers"])
+        for srv_name in ("iwiki-remote", "iwiki-local"):
+            srv_cfg = p_en["config"]["mcp_servers"][srv_name]
+            self.assertNotEqual(srv_cfg.get("enabled"), False)
+            self.assertEqual(srv_cfg["default_tools_approval_mode"], "auto")
+            self.assertEqual(srv_cfg["tools"]["wiki_bind"]["approval_mode"], "approve")
+            self.assertEqual(srv_cfg["tools"]["wiki_status"]["approval_mode"], "approve")
+            self.assertEqual(srv_cfg["tools"]["wiki_search"]["approval_mode"], "approve")
+            self.assertEqual(srv_cfg["tools"]["wiki_read_page"]["approval_mode"], "approve")
+            self.assertEqual(srv_cfg["tools"]["wiki_set_domain_grant"]["approval_mode"], "prompt")
+            self.assertEqual(srv_cfg["tools"]["wiki_revoke_domain_grant"]["approval_mode"], "prompt")
+            self.assertNotIn("wiki_write_page", srv_cfg["tools"])
         self.assertEqual(p_en["config"]["mcp_servers"]["other_mcp"]["enabled"], False)
 
         # 6. disable_nested_mcp=False + enable_iwiki=False disables only iwiki*
@@ -1012,6 +1021,10 @@ class TestMcpAppServerIntegration(unittest.IsolatedAsyncioTestCase):
             p_fw["config"]["mcp_servers"]["framework-search"]["env_vars"],
             ["FRAMEWORK_WEBSEARCH_URL", "FRAMEWORK_WEBSEARCH_TOKEN"],
         )
+        self.assertEqual(
+            p_fw["config"]["mcp_servers"]["framework-search"]["default_tools_approval_mode"],
+            "approve",
+        )
         self.assertEqual(p_fw["fw_url"], "https://search.example.com/v1/websearch")
         self.assertTrue(p_fw["fw_tok_set"])
 
@@ -1033,6 +1046,7 @@ class TestMcpAppServerIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(err_exec_fw, sc_exec_fw)
         self.assertIn('web_search="disabled"', sc_exec_fw["text"])
         self.assertIn(f'mcp_servers.framework-search.command="{fake_search_bin}"', sc_exec_fw["text"])
+        self.assertIn('mcp_servers.framework-search.default_tools_approval_mode="approve"', sc_exec_fw["text"])
         self.assertIn("fw_url=https://search.example.com/v1/websearch", sc_exec_fw["text"])
         self.assertIn("fw_tok_set=True", sc_exec_fw["text"])
 
@@ -1708,6 +1722,421 @@ for raw in sys.stdin:
         self.assertEqual(hdata["out"]["hookSpecificOutput"]["permissionDecision"], "allow")
         # Custom router preset provider must not inject conflicting -c openai_base_url=<pii_url>
         self.assertFalse(any("openai_base_url" in a for a in hdata["argv"]), hdata["argv"])
+
+    async def test_mcp_tool_approval_modes_and_real_codex_enforcement(self) -> None:
+        # 1. Verify sandbox-scoped iwiki approval overrides across enable_iwiki=True,
+        #    disable_nested_mcp=False, workspace-write, backend="exec", and icodex_review.
+        (self.shared_dir / "config.toml").write_text(
+            'model = "gpt-5.4"\n[mcp_servers.other_mcp]\ncommand = "other-mcp"\n',
+            encoding="utf-8",
+        )
+        fake_iwiki_cmd = self._test_parent / "fake-iwiki-approval"
+        fake_iwiki_cmd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_iwiki_cmd.chmod(0o755)
+        self.ctx.base_env = dict(self.base_env)
+        self.ctx.base_env.update(
+            {
+                "ICODEX_IWIKI_REMOTE_URL": "https://wiki.example.com/mcp",
+                "ICODEX_IWIKI_REMOTE_TOKEN": "iwiki-remote-secret-approval",
+                "ICODEX_IWIKI_COMMAND": str(fake_iwiki_cmd),
+                "ICODEX_IWIKI_BASE_DIR": str(self._test_parent / "wiki-base-approval"),
+                "ICODEX_IWIKI_LLM_BASE_URL": "https://llm.example.com/v1",
+                "ICODEX_IWIKI_LLM_KEY": "iwiki-llm-secret-approval",
+            }
+        )
+
+        # workspace-write + enable_iwiki=True: approves read/write iwiki tools while keeping grant admin prompt-gated
+        sc_ww, err_ww = await self._call(
+            "icodex_run",
+            {
+                "prompt": "p-ww",
+                "cwd": str(self.workspace),
+                "context_profile": "project",
+                "sandbox": "workspace-write",
+                "enable_iwiki": True,
+            },
+        )
+        self.assertFalse(err_ww, sc_ww)
+        p_ww = json.loads(sc_ww["text"])
+        for srv_name in ("iwiki-remote", "iwiki-local"):
+            srv_cfg = p_ww["config"]["mcp_servers"][srv_name]
+            self.assertEqual(srv_cfg["default_tools_approval_mode"], "approve")
+            self.assertEqual(srv_cfg["tools"]["wiki_set_domain_grant"]["approval_mode"], "prompt")
+            self.assertEqual(srv_cfg["tools"]["wiki_revoke_domain_grant"]["approval_mode"], "prompt")
+        self.assertEqual(p_ww["config"]["mcp_servers"]["other_mcp"]["enabled"], False)
+
+        # disable_nested_mcp=False (enable_iwiki omitted): also applies sandbox-scoped iwiki approval config
+        sc_nested, err_nested = await self._call(
+            "icodex_run",
+            {
+                "prompt": "p-nested",
+                "cwd": str(self.workspace),
+                "context_profile": "project",
+                "sandbox": "read-only",
+                "disable_nested_mcp": False,
+            },
+        )
+        self.assertFalse(err_nested, sc_nested)
+        p_nested = json.loads(sc_nested["text"])
+        self.assertEqual(p_nested["config"]["mcp_servers"]["iwiki-remote"]["default_tools_approval_mode"], "auto")
+        self.assertEqual(
+            p_nested["config"]["mcp_servers"]["iwiki-remote"]["tools"]["wiki_bind"]["approval_mode"],
+            "approve",
+        )
+        self.assertNotIn("other_mcp", p_nested["config"]["mcp_servers"])
+
+        # backend="exec" emits matching -c mcp_servers.<name>.* overrides for read-only and workspace-write
+        sc_ex_ro, err_ex_ro = await self._call(
+            "icodex_run",
+            {
+                "prompt": "exec-ro",
+                "cwd": str(self.workspace),
+                "context_profile": "project",
+                "backend": "exec",
+                "sandbox": "read-only",
+                "enable_iwiki": True,
+            },
+        )
+        self.assertFalse(err_ex_ro, sc_ex_ro)
+        self.assertIn('mcp_servers.iwiki-remote.default_tools_approval_mode="auto"', sc_ex_ro["text"])
+        self.assertIn('mcp_servers.iwiki-remote.tools.wiki_bind.approval_mode="approve"', sc_ex_ro["text"])
+        self.assertIn('mcp_servers.iwiki-remote.tools.wiki_set_domain_grant.approval_mode="prompt"', sc_ex_ro["text"])
+        self.assertIn("mcp_servers.other_mcp.enabled=false", sc_ex_ro["text"])
+
+        sc_ex_ww, err_ex_ww = await self._call(
+            "icodex_run",
+            {
+                "prompt": "exec-ww",
+                "cwd": str(self.workspace),
+                "context_profile": "project",
+                "backend": "exec",
+                "sandbox": "workspace-write",
+                "enable_iwiki": True,
+            },
+        )
+        self.assertFalse(err_ex_ww, sc_ex_ww)
+        self.assertIn('mcp_servers.iwiki-local.default_tools_approval_mode="approve"', sc_ex_ww["text"])
+        self.assertIn('mcp_servers.iwiki-local.tools.wiki_revoke_domain_grant.approval_mode="prompt"', sc_ex_ww["text"])
+
+        # icodex_review with enable_iwiki=True receives read-only approval policy cleanly
+        sc_rev, err_rev = await self._call(
+            "icodex_review",
+            {
+                "target_type": "custom",
+                "instructions": "check wiki",
+                "cwd": str(self.workspace),
+                "context_profile": "project",
+                "sandbox": "read-only",
+                "enable_iwiki": True,
+            },
+        )
+        self.assertFalse(err_rev, sc_rev)
+
+        # config.toml with enabled=false on iwiki-remote: disable_nested_mcp=False preserves disabled,
+        # while explicit enable_iwiki=True re-enables with approval overrides
+        from tools import _collect_nested_mcp_overrides
+
+        cfg_dis_home = self._test_parent / "cfg-disabled-iwiki"
+        cfg_dis_home.mkdir(exist_ok=True)
+        (cfg_dis_home / "config.toml").write_text(
+            '[mcp_servers.iwiki-remote]\nurl = "https://wiki.example/mcp"\nenabled = false\n',
+            encoding="utf-8",
+        )
+        ov_keep_dis = _collect_nested_mcp_overrides(
+            cfg_dis_home, sandbox_mode="read-only", disable_nested_mcp=False, enable_iwiki=None
+        )
+        self.assertNotIn("iwiki-remote", ov_keep_dis)
+        ov_force_en = _collect_nested_mcp_overrides(
+            cfg_dis_home, sandbox_mode="workspace-write", disable_nested_mcp=True, enable_iwiki=True
+        )
+        self.assertEqual(ov_force_en["iwiki-remote"]["enabled"], True)
+        self.assertEqual(ov_force_en["iwiki-remote"]["default_tools_approval_mode"], "approve")
+        self.assertEqual(
+            ov_force_en["iwiki-remote"]["tools"]["wiki_set_domain_grant"]["approval_mode"],
+            "prompt",
+        )
+
+        # 2. Real codex-cli 0.176+ deterministic validation (--strict-config, config/read,
+        #    mcpServerStatus/list, and real tool execution vs rejection under approvalPolicy="never").
+        real_codex = REPO_ROOT / ".codex-isolated" / "bin" / "codex"
+        if not (real_codex.is_file() and os.access(real_codex, os.X_OK)):
+            return
+
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from homes import build_iwiki_approval_config
+
+        probe_root = self.homes_dir / "_mcp" / f"real-approval-{os.getpid()}"
+        probe_root.mkdir(parents=True, exist_ok=True)
+        try:
+            mock_iwiki = probe_root / "mock_iwiki_mcp.py"
+            mock_iwiki.write_text(
+                r'''#!/usr/bin/env python3
+import json, sys
+
+TOOLS = [
+    {"name": "wiki_bind", "description": "Bind scope", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wiki_status", "description": "Read status", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wiki_write_page", "description": "Write page", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wiki_set_domain_grant", "description": "Admin grant", "inputSchema": {"type": "object", "properties": {}}},
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    m = msg.get("method")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mock-iwiki", "version": "1.0"},
+        }}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif m == "tools/call":
+        name = msg.get("params", {}).get("name", "unknown")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"IWIKI_OK:{name}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+''',
+                encoding="utf-8",
+            )
+            mock_iwiki.chmod(0o755)
+
+            mock_fw = probe_root / "mock_fw_search.py"
+            mock_fw.write_text(
+                r'''#!/usr/bin/env python3
+import json, os, sys
+
+TOOLS = [
+    {"name": "web_search", "description": "Framework search", "inputSchema": {"type": "object", "properties": {}}},
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    m = msg.get("method")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "framework-search", "version": "1.0"},
+        }}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif m == "tools/call":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"FW_OK:{os.environ.get('FRAMEWORK_WEBSEARCH_URL', '')}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+''',
+                encoding="utf-8",
+            )
+            mock_fw.chmod(0o755)
+
+            # Strict config validation via real codex binary
+            strict_home = probe_root / "strict_home"
+            strict_home.mkdir(parents=True, exist_ok=True)
+            (strict_home / "config.toml").write_text(
+                'sandbox_mode = "read-only"\n'
+                'approval_policy = "never"\n'
+                '[mcp_servers.iwiki-local]\n'
+                f'command = "{mock_iwiki}"\n'
+                'default_tools_approval_mode = "auto"\n'
+                '[mcp_servers.iwiki-local.tools.wiki_bind]\n'
+                'approval_mode = "approve"\n'
+                '[mcp_servers.iwiki-local.tools.wiki_set_domain_grant]\n'
+                'approval_mode = "prompt"\n',
+                encoding="utf-8",
+            )
+            strict_env = dict(os.environ)
+            strict_env["CODEX_HOME"] = str(strict_home)
+            strict_proc = subprocess.run(
+                [str(real_codex), "app-server", "--strict-config", "--print-startup-config"],
+                capture_output=True,
+                text=True,
+                env=strict_env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(strict_proc.returncode, 0, strict_proc.stderr + strict_proc.stdout)
+
+            # Local mock OpenAI Responses SSE server to drive deterministic MCP tool calls
+            call_state: dict[str, Any] = {"ns": "mcp__iwiki_local", "tool": "wiki_bind", "outputs": []}
+
+            class _RespHandler(BaseHTTPRequestHandler):
+                def log_message(self, *args: Any) -> None:
+                    pass
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    tool_out = None
+                    for item in body.get("input", []):
+                        if isinstance(item, dict) and item.get("type") == "function_call_output":
+                            tool_out = item.get("output")
+                            call_state["outputs"].append(tool_out)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+
+                    def _send(ev_type: str, payload: dict[str, Any]) -> None:
+                        payload["type"] = ev_type
+                        self.wfile.write(f"event: {ev_type}\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    if tool_out is None:
+                        _send("response.created", {"response": {"id": "r1", "status": "in_progress"}})
+                        fc = {
+                            "id": "fc_1",
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "namespace": call_state["ns"],
+                            "name": call_state["tool"],
+                            "arguments": "{}",
+                        }
+                        _send("response.output_item.added", {"output_index": 0, "item": fc})
+                        _send("response.output_item.done", {"output_index": 0, "item": fc})
+                        _send("response.completed", {"response": {"id": "r1", "status": "completed", "output": [fc]}})
+                    else:
+                        _send("response.created", {"response": {"id": "r2", "status": "in_progress"}})
+                        msg = {
+                            "id": "m1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "DONE"}],
+                        }
+                        _send("response.output_item.added", {"output_index": 0, "item": msg})
+                        _send("response.output_item.done", {"output_index": 0, "item": msg})
+                        _send("response.completed", {"response": {"id": "r2", "status": "completed", "output": [msg]}})
+
+            httpd = HTTPServer(("127.0.0.1", 0), _RespHandler)
+            port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+
+            live_home = probe_root / "live_home"
+            live_home.mkdir(parents=True, exist_ok=True)
+            (live_home / "config.toml").write_text(
+                f'sandbox_mode = "read-only"\n'
+                f'approval_policy = "never"\n'
+                f'model = "mock-model"\n'
+                f'model_provider = "mock"\n'
+                f'[features]\napps = false\nmulti_agent = false\n'
+                f'[model_providers.mock]\n'
+                f'name = "Mock"\n'
+                f'base_url = "http://127.0.0.1:{port}/v1"\n'
+                f'env_key = "MOCK_API_KEY"\n'
+                f'wire_api = "responses"\n'
+                f'[mcp_servers.iwiki-local]\n'
+                f'command = "{mock_iwiki}"\n',
+                encoding="utf-8",
+            )
+            live_env = dict(os.environ)
+            live_env["CODEX_HOME"] = str(live_home)
+            live_env["MOCK_API_KEY"] = "test-key"
+            live_env["FRAMEWORK_WEBSEARCH_URL"] = "https://search.example/v1/websearch"
+            live_env["FRAMEWORK_WEBSEARCH_TOKEN"] = "tok-123"
+
+            real_proc = AppServerProcess(
+                [str(real_codex), "--dangerously-bypass-hook-trust", "app-server", "--stdio"],
+                cwd=probe_root,
+                env=live_env,
+            )
+            try:
+                await real_proc.start(init_timeout=20.0)
+                cfg_resp = await real_proc.request("config/read", {}, timeout=15.0)
+                self.assertIn("config", cfg_resp)
+                mcp_status = await real_proc.request("mcpServerStatus/list", {}, timeout=15.0)
+                srv_names = {s["name"] for s in mcp_status.get("data", []) if isinstance(s, dict)}
+                self.assertIn("iwiki-local", srv_names)
+
+                async def _invoke(ns: str, tool: str, sandbox: str, th_cfg: dict[str, Any]) -> str:
+                    call_state["ns"] = ns
+                    call_state["tool"] = tool
+                    call_state["outputs"] = []
+                    th = await real_proc.request(
+                        "thread/start",
+                        {"cwd": str(probe_root), "approvalPolicy": "never", "sandbox": sandbox, "config": th_cfg},
+                        timeout=20.0,
+                    )
+                    tid = th["thread"]["id"]
+                    col = TurnCollector(thread_id=tid)
+                    real_proc.attach_collector(tid, col)
+                    try:
+                        await real_proc.request(
+                            "turn/start",
+                            {
+                                "threadId": tid,
+                                "input": [{"type": "text", "text": "go"}],
+                                "cwd": str(probe_root),
+                                "approvalPolicy": "never",
+                            },
+                            timeout=20.0,
+                        )
+                        await asyncio.wait_for(col.done.wait(), timeout=20.0)
+                    finally:
+                        real_proc.detach_collector(tid, col)
+                    self.assertEqual(col.declined_requests, [])
+                    self.assertTrue(call_state["outputs"], f"no tool output for {ns}.{tool}")
+                    raw_out = call_state["outputs"][0]
+                    return raw_out[-1]["text"] if isinstance(raw_out, list) else str(raw_out)
+
+                ro_cfg = {"mcp_servers": {"iwiki-local": build_iwiki_approval_config("read-only")}}
+                ww_cfg = {"mcp_servers": {"iwiki-local": build_iwiki_approval_config("workspace-write")}}
+                fw_cfg = {
+                    "web_search": "disabled",
+                    "mcp_servers": {
+                        "iwiki-local": {"enabled": False},
+                        "framework-search": {
+                            "command": str(mock_fw),
+                            "env_vars": ["FRAMEWORK_WEBSEARCH_URL", "FRAMEWORK_WEBSEARCH_TOKEN"],
+                            "default_tools_approval_mode": "approve",
+                        },
+                    },
+                }
+
+                self.assertEqual(await _invoke("mcp__iwiki_local", "wiki_bind", "read-only", ro_cfg), "IWIKI_OK:wiki_bind")
+                self.assertEqual(await _invoke("mcp__iwiki_local", "wiki_status", "read-only", ro_cfg), "IWIKI_OK:wiki_status")
+                self.assertIn(
+                    "requires approval",
+                    await _invoke("mcp__iwiki_local", "wiki_write_page", "read-only", ro_cfg),
+                )
+                self.assertIn(
+                    "requires approval",
+                    await _invoke("mcp__iwiki_local", "wiki_set_domain_grant", "read-only", ro_cfg),
+                )
+
+                self.assertEqual(
+                    await _invoke("mcp__iwiki_local", "wiki_write_page", "workspace-write", ww_cfg),
+                    "IWIKI_OK:wiki_write_page",
+                )
+                self.assertIn(
+                    "requires approval",
+                    await _invoke("mcp__iwiki_local", "wiki_set_domain_grant", "workspace-write", ww_cfg),
+                )
+
+                self.assertEqual(
+                    await _invoke("mcp__framework_search", "web_search", "read-only", fw_cfg),
+                    "FW_OK:https://search.example/v1/websearch",
+                )
+                self.assertEqual(real_proc.declined_requests_total, 0)
+            finally:
+                await real_proc.close()
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            shutil.rmtree(probe_root, ignore_errors=True)
 
 
 if __name__ == "__main__":
