@@ -45,6 +45,7 @@ class TestSchemaAndStdlibInvariants(unittest.TestCase):
             "icodex_job_status",
             "icodex_job_wait",
             "icodex_job_cancel",
+            "icodex_job_steer",
             "icodex_status",
         }
         self.assertEqual(names, expected)
@@ -151,7 +152,7 @@ class TestStdioBootstrapAndPurity(unittest.TestCase):
             self.assertEqual(parse_errors, 1)
             self.assertEqual(by_id[1]["result"]["protocolVersion"], "2025-03-26")
             self.assertEqual(by_id[2]["result"], {})
-            self.assertEqual(len(by_id[3]["result"]["tools"]), 11)
+            self.assertEqual(len(by_id[3]["result"]["tools"]), 12)
             status_sc = by_id[4]["result"]["structuredContent"]
             self.assertFalse(by_id[4]["result"]["isError"])
             self.assertEqual(status_sc["codex_version"], "codex-cli 0.176.0-mock")

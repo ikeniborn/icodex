@@ -7,6 +7,7 @@ import argparse
 import dataclasses
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -52,6 +53,18 @@ class RunnerError(Exception):
 
 
 TOPIC_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+PRESET_NAME_RE = re.compile(r"[A-Za-z0-9._-]+\Z")
+_PROVIDER_KEYS = (
+    "name",
+    "base_url",
+    "env_key",
+    "wire_api",
+    "requires_openai_auth",
+    "supports_websockets",
+    "query_params",
+    "http_headers",
+    "env_http_headers",
+)
 
 
 @dataclass(frozen=True)
@@ -60,12 +73,95 @@ class RunnerConfig:
     codex_home: Path
     shared_root: Path
     binary: Path
+    model_override: str | None = None
+    effort_override: str | None = None
+    router_preset: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "target_root", self.target_root.resolve())
         object.__setattr__(self, "codex_home", self.codex_home.resolve())
         object.__setattr__(self, "shared_root", self.shared_root.resolve())
         object.__setattr__(self, "binary", self.binary.resolve())
+
+
+def _load_toml_file(path: Path) -> dict[str, object]:
+    toml_lite_path = Path(__file__).resolve().parents[2] / "icodex-mcp" / "toml_lite.py"
+    if toml_lite_path.is_file():
+        spec = importlib.util.spec_from_file_location("_icodex_runner_toml_lite", toml_lite_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.load_file(path)  # type: ignore[no-any-return]
+    import tomllib  # pragma: no cover - fallback when run outside repo layout
+
+    with path.open("rb") as stream:
+        return tomllib.load(stream)
+
+
+def _resolve_router_preset(
+    shared_root: Path,
+    preset_name: str,
+) -> tuple[str | None, str | None, dict[str, dict[str, object]]]:
+    if PRESET_NAME_RE.fullmatch(preset_name) is None:
+        raise RunnerError(f"invalid router preset name: {preset_name}")
+    router_file = shared_root / "router.toml"
+    if not router_file.is_file():
+        raise RunnerError(f"router presets file missing: {router_file}")
+    parsed = _load_toml_file(router_file)
+    presets = parsed.get("presets")
+    if not isinstance(presets, Mapping) or preset_name not in presets:
+        raise RunnerError(f"unknown router preset: {preset_name}")
+    entry = presets[preset_name]
+    if not isinstance(entry, Mapping):
+        raise RunnerError(f"malformed router preset: {preset_name}")
+    model = entry.get("model") if isinstance(entry.get("model"), str) and entry.get("model") else None
+    model_provider = (
+        entry.get("model_provider")
+        if isinstance(entry.get("model_provider"), str) and entry.get("model_provider")
+        else None
+    )
+    providers: dict[str, dict[str, object]] = {}
+    raw_providers = entry.get("providers")
+    if isinstance(raw_providers, Mapping):
+        for pid, pval in raw_providers.items():
+            if not isinstance(pval, Mapping):
+                continue
+            filtered = {k: pval[k] for k in _PROVIDER_KEYS if k in pval}
+            if filtered:
+                providers[str(pid)] = filtered
+    for pid, pcfg in providers.items():
+        ek = pcfg.get("env_key")
+        if isinstance(ek, str) and ek and not os.environ.get(ek):
+            raise RunnerError(f"router preset '{preset_name}': provider '{pid}' requires {ek}")
+        ehh = pcfg.get("env_http_headers")
+        if isinstance(ehh, Mapping):
+            for header_name, env_name in ehh.items():
+                if isinstance(env_name, str) and env_name and not os.environ.get(env_name):
+                    raise RunnerError(
+                        f"router preset '{preset_name}': provider '{pid}' header '{header_name}' requires {env_name}"
+                    )
+    return model, model_provider, providers
+
+
+def _fallback_profile_defaults(policy: ValidatedPolicy, task_id: str) -> dict[str, str]:
+    task = _task(policy, task_id)
+    preferred = task.get("preferred_profiles")
+    profiles = policy.registry.get("profiles")
+    if (
+        isinstance(preferred, Sequence)
+        and not isinstance(preferred, (str, bytes))
+        and preferred
+        and isinstance(profiles, Mapping)
+    ):
+        first_id = str(preferred[0])
+        prof = profiles.get(first_id)
+        if isinstance(prof, Mapping):
+            return {
+                "profile": first_id,
+                "model": str(prof.get("model") or ""),
+                "effort": str(prof.get("effort") or "medium"),
+            }
+    return {"profile": "override", "model": "", "effort": "medium"}
 
 
 @dataclass(frozen=True)
@@ -599,9 +695,17 @@ def _run_one(
     run: Mapping[str, object] | None = None,
 ) -> _TaskResult:
     state_root = routing_root(config.codex_home)
+    has_override = bool(config.model_override or config.effort_override or config.router_preset)
+    preset_model: str | None = None
+    preset_provider: str | None = None
+    preset_providers: dict[str, dict[str, object]] = {}
+    if config.router_preset:
+        preset_model, preset_provider, preset_providers = _resolve_router_preset(
+            config.shared_root, config.router_preset
+        )
     cached = (
         _cached_selection(state_root, run, config, topic, task_id, policy)
-        if run is not None
+        if (run is not None and not has_override)
         else None
     )
     model_list_required = cached is None
@@ -617,12 +721,30 @@ def _run_one(
         selection = cached
         if selection is None:
             available = _model_list(client)
-            selected = select_validated_profile(policy, task_id, available)
+            try:
+                selected = select_validated_profile(policy, task_id, available)
+            except PolicyError:
+                if config.model_override or preset_model:
+                    selected = _fallback_profile_defaults(policy, task_id)
+                else:
+                    raise
+            if has_override:
+                effective_model = config.model_override or preset_model or str(selected["model"])
+                effective_effort = config.effort_override or str(selected["effort"])
+                if not effective_model:
+                    raise RunnerError(f"no model resolved for task {task_id}")
+                selected = {
+                    "profile": str(selected["profile"]),
+                    "model": effective_model,
+                    "effort": effective_effort,
+                }
             selection = _selection_tuple(policy, task_id, selected)
-        thread_result = client.request(
-            "thread/start",
-            {"cwd": str(config.target_root), "model": selection.model},
-        )
+        thread_params: dict[str, object] = {"cwd": str(config.target_root), "model": selection.model}
+        if preset_provider:
+            thread_params["modelProvider"] = preset_provider
+        if preset_providers:
+            thread_params["config"] = {"model_providers": preset_providers}
+        thread_result = client.request("thread/start", thread_params)
         thread_id, session_id = _thread_id(thread_result)
         params: dict[str, object] = {
             "threadId": thread_id,
@@ -664,7 +786,8 @@ def _run_one(
     decision = load_decision(state_root, session_id)
     authorized_session: str | None = None
     if decision is not None:
-        save_selection_cache(state_root, run_id, selection, session_id)
+        if not has_override:
+            save_selection_cache(state_root, run_id, selection, session_id)
         authorized_session = session_id
     return _TaskResult(transition, summary, evidence, selection, authorized_session)
 
@@ -799,6 +922,9 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--shared-root", type=Path, required=True)
         command.add_argument("--binary", type=Path, required=True)
         command.add_argument("--topic", required=True)
+        command.add_argument("--model", default=None)
+        command.add_argument("--reasoning-effort", default=None)
+        command.add_argument("--router-preset", default=None)
         if name == "run-task":
             command.add_argument("--task", required=True)
     return parser
@@ -806,7 +932,15 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(arguments: list[str] | None = None) -> int:
     args = _parser().parse_args(arguments)
-    config = RunnerConfig(args.target_root, args.codex_home, args.shared_root, args.binary)
+    config = RunnerConfig(
+        args.target_root,
+        args.codex_home,
+        args.shared_root,
+        args.binary,
+        model_override=args.model or None,
+        effort_override=args.reasoning_effort or None,
+        router_preset=args.router_preset or None,
+    )
     if args.command == "run-task":
         return run_task(config, args.topic, args.task)
     return orchestrate(config, args.topic)

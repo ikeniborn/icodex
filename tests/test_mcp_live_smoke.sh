@@ -85,7 +85,8 @@ r_ro_read = rpc(3, "tools/call", {"name": "icodex_exec_command", "arguments": {"
 r_ro_write = rpc(4, "tools/call", {"name": "icodex_exec_command", "arguments": {"command": ["sh", "-c", "echo blocked > ro_probe.txt"], "cwd": workdir, "sandbox": "read-only"}})
 r_ww_write = rpc(5, "tools/call", {"name": "icodex_exec_command", "arguments": {"command": ["sh", "-c", "echo written > ww_probe.txt && cat ww_probe.txt"], "cwd": workdir, "sandbox": "workspace-write"}})
 r_ceiling = rpc(6, "tools/call", {"name": "icodex_exec_command", "arguments": {"command": ["true"], "cwd": workdir, "sandbox": "danger-full-access"}})
-r_status = rpc(7, "tools/call", {"name": "icodex_status", "arguments": {}})
+r_threads = rpc(7, "tools/call", {"name": "icodex_threads", "arguments": {"action": "list", "cwd": workdir, "limit": 5}})
+r_status = rpc(8, "tools/call", {"name": "icodex_status", "arguments": {}})
 
 pooled = r_status["result"]["structuredContent"]["pooled_app_servers"]
 pooled_pids = [p["pid"] for p in pooled if p.get("pid")]
@@ -118,6 +119,9 @@ summary = {
     "ww_probe_exists": (Path(workdir) / "ww_probe.txt").exists(),
     "ceiling_error": r_ceiling["result"]["isError"],
     "ceiling_code": r_ceiling["result"]["structuredContent"]["error"]["code"],
+    "threads_error": r_threads["result"]["isError"],
+    "status_has_search": "search" in r_status["result"]["structuredContent"],
+    "status_has_iwiki": "iwiki" in r_status["result"]["structuredContent"],
     "iwiki_polluted": (Path(workdir) / ".iwiki.toml").exists(),
     "pooled_count": len(pooled_pids),
     "orphans": orphans,
@@ -141,6 +145,9 @@ fi
 assert_contains "bwrap workspace-write passed" "$OUTPUT" '"ww_write_exit": 0'
 assert_contains "bwrap workspace-write created file" "$OUTPUT" '"ww_probe_exists": true'
 assert_contains "sandbox ceiling blocked danger-full-access" "$OUTPUT" '"ceiling_code": "sandbox_ceiling_exceeded"'
+assert_contains "icodex_threads list succeeded" "$OUTPUT" '"threads_error": false'
+assert_contains "icodex_status exposes search summary" "$OUTPUT" '"status_has_search": true'
+assert_contains "icodex_status exposes iwiki summary" "$OUTPUT" '"status_has_iwiki": true'
 assert_contains "target cwd not polluted with .iwiki.toml" "$OUTPUT" '"iwiki_polluted": false'
 assert_contains "zero orphan codex processes" "$OUTPUT" '"orphans": []'
 

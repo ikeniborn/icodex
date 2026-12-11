@@ -14,31 +14,34 @@
 
 ## Tools (v1)
 
-All tool schemas use flat root `{"type": "object", "properties": ...}` definitions (zero root `anyOf`/`oneOf`/`allOf`) for full compatibility with Claude Code and other strict harnesses.
+All 12 tool schemas use flat root `{"type": "object", "properties": ...}` definitions (zero root `anyOf`/`oneOf`/`allOf`) for full compatibility with Claude Code and other strict harnesses.
 
 | Tool | Purpose |
 |------|---------|
-| `icodex_run` | Run an LLM task with explicit `model`, `reasoning_effort`, `router_preset`, `sandbox`, `context_profile` (`minimal`/`project`), `thread_id` (resume), `fork_from_thread_id`, `worktree`, `output_schema`, `backend` (`app-server`/`exec`), `timeout_seconds`, and `async_mode`. |
+| `icodex_run` | Run an LLM task with explicit `model`, `reasoning_effort`, `router_preset`, `sandbox`, `context_profile` (`minimal`/`project`), `enable_iwiki`, `search_mode` / `web_search`, multimodal `images` (local files or URLs), `thread_id` (resume), `fork_from_thread_id`, `worktree`, `output_schema` (returns clean `final_text`, `commentary`, parsed `structured_output`, plus backward-compatible `text`), `backend` (`app-server`/`exec`), `timeout_seconds`, and `async_mode`. |
 | `icodex_exec_command` | Direct sandboxed shell command via App Server `command/exec` (zero LLM tokens; enforces `read-only`/`workspace-write` sandbox). |
-| `icodex_review` | Code review via App Server `review/start` (`uncommittedChanges`, `baseBranch`, `commit`, `custom`). |
-| `icodex_run_task` | Wrapper orchestration (`--run-task <topic> <task-id>`) via `lib/profile/runner.py` in the isolated MCP project home (never creates `.iwiki.toml`). |
-| `icodex_orchestrate` | Wrapper orchestration (`--orchestrate <topic>`) with hybrid sync/async job tracking and cancellation. |
-| `icodex_list_models` | Query Codex `model/list` plus configured presets from `.codex-isolated/router.toml` (secret values are never exposed). |
-| `icodex_threads` | Manage threads (`list`, `read`, `archive`). |
+| `icodex_review` | Code review via App Server `review/start` (`uncommittedChanges`, `baseBranch`, `commit`, `custom`) with optional `enable_iwiki`, `search_mode`, `web_search`, and clean `final_text`. |
+| `icodex_run_task` | Wrapper orchestration (`--run-task <topic> <task-id>`) via `lib/profile/runner.py` in the isolated MCP project home (never creates `.iwiki.toml`) with optional `model`, `reasoning_effort`, and `router_preset` overrides. |
+| `icodex_orchestrate` | Wrapper orchestration (`--orchestrate <topic>`) with hybrid sync/async job tracking, cancellation, and optional `model`, `reasoning_effort`, and `router_preset` overrides. |
+| `icodex_list_models` | Query Codex `model/list` plus configured presets from `.codex-isolated/router.toml` (including `search_mode`, `ready`, `missing_env_keys`; secret values are never exposed). |
+| `icodex_threads` | Manage threads (`list`, `read`, `archive`, `delete`). |
 | `icodex_job_status` | Inspect one job by `job_id` or list all active/recent jobs. |
 | `icodex_job_wait` | Wait up to `timeout_seconds` for a promoted/async job, streaming `notifications/progress`. |
+| `icodex_job_steer` | Steer an active running App Server job via `turn/steer` (appending new instructions or images without cancelling the turn). |
 | `icodex_job_cancel` | Cancel a running job via `turn/interrupt` or subprocess group termination. |
-| `icodex_status` | Diagnostics: versions, policy ceilings, pooled processes, job counters, auth readiness, router presets. |
+| `icodex_status` | Diagnostics: versions, policy ceilings, pooled processes, job counters, auth readiness, `iwiki` & `search` readiness, and router presets. |
 
-## Context Profiles
+## Context Profiles, `iwiki`, and Web Search Policy
 
-- **`minimal` (default):** Lightweight `CODEX_HOME` under `$ICODEX_HOMES_DIR/_mcp/minimal/` with `auth.json`, `rules -> rules-no-prompt`, and a minimal `config.toml` (no 54 KB `AGENTS.md`, no hooks, plugins, skills, apps, or nested MCP servers).
+- **`minimal` (default):** Lightweight `CODEX_HOME` under `$ICODEX_HOMES_DIR/_mcp/minimal/` with `auth.json`, `rules -> rules-no-prompt`, and a minimal `config.toml` (no 54 KB `AGENTS.md`, no hooks, plugins, skills, apps, or nested MCP servers, and never wires `iwiki`).
 - **`project` (opt-in):** Pass `context_profile="project"` per call or `--default-context project` at server startup. Uses a flock-serialized home under `$ICODEX_HOMES_DIR/_mcp/project/<project>-<hash>/` with skills/plugins/AGENTS.md, `rules-no-prompt`, caveman stripped, never auto-creating `.iwiki.toml` in target `cwd`, and never colliding with live interactive sessions.
+  - When `ICODEX_IWIKI_*` env vars are configured (from `.codex_config` or environment), `prepare_project_home` wires `[mcp_servers.iwiki-remote]` and (when configured) `[mcp_servers.iwiki-local]` / `[mcp_servers.iwiki]` with `IWIKI_PROJECT_DIR=<project_root>` and forwards secret tokens via env vars only. Use `enable_iwiki=true` (or `disable_nested_mcp=false`) on `icodex_run`/`icodex_review` to keep `iwiki` enabled while other nested MCPs stay disabled; domain scope comes strictly from an existing `<cwd>/.iwiki.toml`.
+- **Web search policy:** Supports `ICODEX_SEARCH_MODE` (unrouted), `ICODEX_ROUTER_SEARCH_MODE` (routed), preset-level `search_mode` in `.codex-isolated/router.toml`, and per-call `search_mode` (`inherit` | `native` | `framework` | `disabled`) or `web_search` (`live` | `cached` | `disabled`) overrides. When `framework` is selected, injects inline `[mcp_servers.framework-search]` with `FRAMEWORK_WEBSEARCH_URL`/`FRAMEWORK_WEBSEARCH_TOKEN` env forwarding (never written to `config.toml`) and disables native `web_search`.
 
 ## Security Defaults & Controls
 
 - **Sandbox default & ceiling:** Default `sandbox="read-only"` with `approvalPolicy="never"`; server ceiling `--max-sandbox workspace-write` by default. `danger-full-access` requires an explicit `--max-sandbox danger-full-access`.
-- **Allowed roots:** Restrict target `cwd` and `writable_roots` (resolving symlinks) via repeatable `--allowed-root <path>` or `ICODEX_MCP_ALLOWED_ROOTS` (`:`-separated).
+- **Allowed roots:** Restrict target `cwd`, `writable_roots`, and local `images` paths (resolving symlinks) via repeatable `--allowed-root <path>` or `ICODEX_MCP_ALLOWED_ROOTS` (`:`-separated).
 - **Recursion guard:** `ICODEX_MCP_DEPTH` / `ICODEX_MCP_MAX_DEPTH` (default max depth `2`) prevents nested MCP invocation loops.
 - **Fail-closed approvals:** Any unexpected App Server `ServerRequest` (command/file/patch/permission approval, user input, elicitation, dynamic tool call) receives an immediate schema-valid decline response.
 - **Loopback HTTP hardening:** `--transport http` refuses non-loopback bind hosts, enforces loopback `Host` header, validates `Origin`, requires constant-time `Authorization: Bearer <token>` (auto-generated if omitted), and caps request bodies at 4 MiB.
@@ -49,7 +52,7 @@ When `icodex_run`, `icodex_review`, `icodex_run_task`, or `icodex_orchestrate` r
 
 1. If it finishes within `timeout_seconds` (default `120`), the tool returns the final result synchronously while streaming `notifications/progress` when `_meta.progressToken` is set.
 2. If `timeout_seconds` elapses (or `async_mode=true`), the server **does not kill the task** — it promotes the execution and returns `status="running"`, `job_id`, `thread_id`, and `partial_text`.
-3. Poll with `icodex_job_status`, block with `icodex_job_wait`, or stop cleanly with `icodex_job_cancel` (or MCP `notifications/cancelled`).
+3. Poll with `icodex_job_status`, block with `icodex_job_wait`, steer in-flight App Server turns with `icodex_job_steer`, or stop cleanly with `icodex_job_cancel` (or MCP `notifications/cancelled`).
 
 ## Harness Configuration Examples
 

@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 
 ProgressSender = Callable[[float, float | None, str], Awaitable[None]]
 CancelHook = Callable[[], Awaitable[None]]
+SteerHook = Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any]]]
 
 
 @dataclass
@@ -31,6 +32,7 @@ class Job:
     started_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
     cancel_hook: CancelHook | None = None
+    steer_hook: SteerHook | None = None
     _progress_listeners: list[ProgressSender] = field(default_factory=list)
     progress_count: int = 0
 
@@ -249,7 +251,7 @@ class JobManager:
             "metadata": dict(job.metadata),
             "hint": (
                 "Task continues running in the background. Use icodex_job_status, "
-                "icodex_job_wait, or icodex_job_cancel with this job_id."
+                "icodex_job_wait, icodex_job_steer, or icodex_job_cancel with this job_id."
             ),
         }
 

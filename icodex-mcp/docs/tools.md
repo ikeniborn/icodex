@@ -1,6 +1,6 @@
 # Справочник MCP-инструментов `icodex-mcp`
 
-Сервер публикует **11 инструментов**. Все входные схемы (`inputSchema`) имеют плоский корневой объект `{"type": "object", "properties": ...}` без корневых `anyOf`, `oneOf` и `allOf` (инвариант проверяется тестом `test_all_tool_schemas_have_flat_root_object` для полной совместимости с Claude Code и другими строгими харнесами).
+Сервер публикует **12 инструментов**. Все входные схемы (`inputSchema`) имеют плоский корневой объект `{"type": "object", "properties": ...}` без корневых `anyOf`, `oneOf` и `allOf` (инвариант проверяется тестом `test_all_tool_schemas_have_flat_root_object` для полной совместимости с Claude Code и другими строгими харнесами).
 
 В протоколе `2025-06-18+` каждый инструмент возвращает и читаемый JSON в `content[0].text`, и структурированный объект в `structuredContent`.
 
@@ -8,17 +8,18 @@
 
 | Инструмент | Назначение | Поддержка async / `job_id` |
 | --- | --- | --- |
-| `icodex_run` | Запуск или продолжение LLM-задачи Codex (модель, `reasoning_effort`, роутер, `worktree`) | Да (гибрид) |
+| `icodex_run` | Запуск или продолжение LLM-задачи Codex (модель, `reasoning_effort`, роутер, `worktree`, `images`, `search_mode`, `enable_iwiki`, `output_schema`) | Да (гибрид) |
 | `icodex_exec_command` | Прямой запуск команды в Linux `bwrap`-песочнице без LLM-токенов | Нет (прямой `timeout_ms`) |
 | `icodex_review` | Код-ревью (`uncommittedChanges`, `baseBranch`, `commit`, `custom`) | Да (гибрид) |
-| `icodex_run_task` | Запуск одной профильной задачи (`icodex --run-task <topic> <task-id>`) | Да (гибрид) |
-| `icodex_orchestrate` | Оркестрация топика (`icodex --orchestrate <topic>`) | Да (гибрид) |
-| `icodex_list_models` | Список живых моделей Codex (`supportedReasoningEfforts`) и пресетов `router.toml` | Нет |
-| `icodex_threads` | Список, чтение и архивация тредов Codex (`list`, `read`, `archive`) | Нет |
+| `icodex_run_task` | Запуск одной профильной задачи (`icodex --run-task <topic> <task-id>`) с опциональными переопределениями `model` / `reasoning_effort` / `router_preset` | Да (гибрид) |
+| `icodex_orchestrate` | Оркестрация топика (`icodex --orchestrate <topic>`) с опциональными переопределениями `model` / `reasoning_effort` / `router_preset` | Да (гибрид) |
+| `icodex_list_models` | Список живых моделей Codex (`supportedReasoningEfforts`) и пресетов `router.toml` (включая `search_mode`) | Нет |
+| `icodex_threads` | Список, чтение, архивация и удаление тредов Codex (`list`, `read`, `archive`, `delete`) | Нет |
 | `icodex_job_status` | Состояние и частичный вывод одного `job_id` или список всех джобов | — |
 | `icodex_job_wait` | Ожидание завершения `job_id` до `timeout_seconds` со стримингом прогресса | — |
+| `icodex_job_steer` | Корректировка активного App Server джоба через `turn/steer` без отмены turn | — |
 | `icodex_job_cancel` | Прерывание джоба (`turn/interrupt` или завершение группы процессов) | — |
-| `icodex_status` | Диагностика сервера: версии, лимиты, пул воркеров, джобы, auth, роутер | Нет |
+| `icodex_status` | Диагностика сервера: версии, лимиты, пул воркеров, джобы, auth, `iwiki`, `search`, роутер | Нет |
 
 ---
 
@@ -43,8 +44,12 @@
 - `worktree_branch` (`string`) — имя ветки для создаваемого worktree.
 - `keep_worktree` (`boolean`) — оставить worktree на диске после завершения для последующей проверки/мерджа.
 - `disable_nested_mcp` (`boolean`) — отключить вложенные MCP-серверы в профиле `project` (по умолчанию `true`).
+- `enable_iwiki` (`boolean`) — явно включить или отключить `iwiki` MCP-серверы (`iwiki-remote`, `iwiki-local`, `iwiki`) в профиле `project` (в профиле `minimal` передача `enable_iwiki: true` отклоняется).
+- `search_mode` (`"inherit" | "native" | "framework" | "disabled"`) — переопределение политики веб-поиска (имеет приоритет над пресетом `router.toml` и `ICODEX_*_SEARCH_MODE`).
+- `web_search` (`"live" | "cached" | "disabled"`) — прямое переопределение нативного Codex `web_search`.
+- `images` (`string[]`) — локальные пути к изображениям (проверяются с разрешением симлинков по `--allowed-root`, передаются как `localImage` в `app-server` или `--image` в `exec`) либо `http(s)://` / `data:image/...` URL (только в `app-server`).
 - `developer_instructions` (`string`) — дополнительные системные/разработческие инструкции для turn.
-- `output_schema` (`object`) — JSON Schema для структурированного финального ответа.
+- `output_schema` (`object`) — JSON Schema для структурированного финального ответа; при валидном JSON результат дополнительно возвращается в поле `structured_output`, а промежуточные комментарии модели отделяются в `commentary` от чистого `final_text` (совместимое поле `text` также содержит чистый финальный ответ).
 - `backend` (`"app-server" | "exec"`) — движок запуска (по умолчанию `app-server`).
 - `timeout_seconds` (`number`) — лимит синхронного ожидания до авто-промоушена в `job_id` (по умолчанию `120`).
 - `async_mode` (`boolean`) — сразу вернуть `job_id` без синхронного ожидания.
@@ -89,22 +94,23 @@
 - `branch` (`string`) — базовая ветка (для `baseBranch`).
 - `sha` (`string`), `title` (`string`) — коммит и заголовок (для `commit`).
 - `instructions` (`string`) — произвольная инструкция ревью (для `custom`).
-- `cwd`, `model`, `reasoning_effort`, `router_preset`, `sandbox`, `context_profile`, `thread_id`, `timeout_seconds`, `async_mode`.
+- `cwd`, `model`, `reasoning_effort`, `router_preset`, `sandbox`, `context_profile`, `disable_nested_mcp`, `enable_iwiki`, `search_mode`, `web_search`, `thread_id`, `timeout_seconds`, `async_mode`.
 
 ---
 
 ## 4. `icodex_run_task` и `icodex_orchestrate`
 
-Запуск профильной оркестрации `icodex` (`docs/profiles/<topic>.yaml`) в изолированном проектном MCP-доме без создания `.iwiki.toml` в `cwd`.
+Запуск профильной оркестрации `icodex` (`docs/profiles/<topic>.yaml`) в изолированном проектном MCP-доме (с поддержкой `iwiki` при наличии `ICODEX_IWIKI_*`, без создания `.iwiki.toml` в `cwd`).
 
-- **`icodex_run_task`:** `topic` (обяз.), `task_id` (обяз.), `cwd`, `timeout_seconds`, `async_mode`.
-- **`icodex_orchestrate`:** `topic` (обяз.), `cwd`, `timeout_seconds`, `async_mode`.
+- **`icodex_run_task`:** `topic` (обяз.), `task_id` (обяз.), `cwd`, `model`, `reasoning_effort`, `router_preset`, `timeout_seconds`, `async_mode`.
+- **`icodex_orchestrate`:** `topic` (обяз.), `cwd`, `model`, `reasoning_effort`, `router_preset`, `timeout_seconds`, `async_mode`.
+- При отсутствии `model` / `reasoning_effort` / `router_preset` сохраняются дефолты манифеста и реестра профилей.
 
 ---
 
 ## 5. `icodex_list_models`
 
-Возвращает актуальный список моделей из `codex app-server` (`model/list`, включая `supportedReasoningEfforts` и дефолты) + метаданные пресетов из `.codex-isolated/router.toml` (`ready`, `missing_env_keys`, без секретов).
+Возвращает актуальный список моделей из `codex app-server` (`model/list`, включая `supportedReasoningEfforts` и дефолты) + метаданные пресетов из `.codex-isolated/router.toml` (`search_mode`, `ready`, `missing_env_keys`, без секретов).
 
 **Параметры:** `include_hidden`, `model_provider`, `limit`, `cursor`, `context_profile`, `cwd`.
 
@@ -113,15 +119,16 @@
 ## 6. `icodex_threads`
 
 Управление тредами Codex в выбранном профиле контекста:
-- `action`: `"list"` (по умолчанию), `"read"`, `"archive"`.
-- `thread_id` (обяз. для `read` и `archive`), `include_turns`, `limit`, `cursor`, `search_term`, `archived`, `context_profile`, `cwd`.
+- `action`: `"list"` (по умолчанию), `"read"`, `"archive"`, `"delete"`.
+- `thread_id` (обяз. для `read`, `archive` и `delete`; `delete` вызывает `thread/delete` и отклоняется с `thread_busy`, если на треде есть активный turn), `include_turns`, `limit`, `cursor`, `search_term`, `archived`, `context_profile`, `cwd`.
 
 ---
 
-## 7. Управление джобами: `icodex_job_status`, `icodex_job_wait`, `icodex_job_cancel`
+## 7. Управление джобами: `icodex_job_status`, `icodex_job_wait`, `icodex_job_steer`, `icodex_job_cancel`
 
 - **`icodex_job_status`:** параметр `job_id` (если не передан — возвращает сводку по всем отслеживаемым джобам).
 - **`icodex_job_wait`:** `job_id` (обяз.), `timeout_seconds` — ждёт завершения, стримя `notifications/progress`; если таймаут снова истёк, возвращает актуальный `running` snapshot с обновлённым `partial_text`.
+- **`icodex_job_steer`:** `job_id` (обяз.), `prompt` (обяз.), `images` (опц.) — отправляет `turn/steer` (`threadId`, `expectedTurnId`, `input`) в активный App Server джоб (`icodex_run` / `icodex_review`) без отмены turn. Для завершённых или CLI-джобов (`exec`, `run-task`, `orchestrate`) отклоняется fail-closed (`job_not_running` / `job_not_steerable`).
 - **`icodex_job_cancel`:** `job_id` (обяз.) — отправляет `turn/interrupt` в `app-server` или завершает группу процессов (`SIGTERM` -> `SIGKILL`) для CLI-джобов.
 
 ---
@@ -133,5 +140,6 @@
 - активный транспорт (`stdio` / `http`);
 - действующую политику безопасности (`default_sandbox`, `max_sandbox`, `default_context`, `allowed_roots`, `current_depth`, `max_depth`, `default_timeout_seconds`);
 - готовность авторизации (`auth_json_present`, `openai_api_key_set`, `pii_proxy_active`);
-- статус пресетов роутера (`ready`, `missing_env_keys`);
+- статус конфигурации `iwiki` (`remote_configured`, `local_configured`) и `search` (`search_mode`, `router_search_mode`, `framework_search_ready`) без секретов;
+- статус пресетов роутера (`ready`, `missing_env_keys`, `search_mode`);
 - список активных процессов `app-server` в пуле и счётчики `jobs`.

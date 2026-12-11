@@ -18,12 +18,78 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
+from urllib.parse import urlsplit
 
 import toml_lite
 from security import PolicyError
 
 _PRESET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TEMPLATE_MANAGED_KEYS = ("model", "model_provider", "model_reasoning_effort", "web_search")
+SEARCH_MODES = ("inherit", "native", "framework", "disabled")
+WEB_SEARCH_MODES = ("live", "cached", "disabled")
+IWIKI_SERVER_NAMES = frozenset({"iwiki", "iwiki-local", "iwiki-remote"})
+
+_IWIKI_REGION_START = "# icodex:iwiki:start"
+_IWIKI_REGION_END = "# icodex:iwiki:end"
+_IWIKI_REMOTE_SCOPE_START = "<!-- icodex:iwiki-remote-scope:start -->"
+_IWIKI_REMOTE_SCOPE_END = "<!-- icodex:iwiki-remote-scope:end -->"
+_IWIKI_STALE_HEADER_RE = re.compile(r"^\[mcp_servers\.iwiki(?:-(?:local|remote))?(?:\]|\.)")
+_IWIKI_ENV_VARS = (
+    "IWIKI_LLM_KEY",
+    "IWIKI_DB_PASSWORD",
+    "IWIKI_SYSTEM1_KEY",
+    "IWIKI_CODE_GRAPH_MCP_TOKEN",
+)
+_IWIKI_SECRET_ENV_MAP = (
+    ("ICODEX_IWIKI_LLM_KEY", "IWIKI_LLM_KEY"),
+    ("ICODEX_IWIKI_DB_PASSWORD", "IWIKI_DB_PASSWORD"),
+    ("ICODEX_IWIKI_SYSTEM1_KEY", "IWIKI_SYSTEM1_KEY"),
+    ("ICODEX_IWIKI_REMOTE_TOKEN", "IWIKI_REMOTE_TOKEN"),
+    ("ICODEX_IWIKI_CODE_GRAPH_MCP_TOKEN", "IWIKI_CODE_GRAPH_MCP_TOKEN"),
+)
+_IWIKI_OPTIONAL_VARS = (
+    "EMBED_MODEL",
+    "EMBED_DIMENSIONS",
+    "TOP_K",
+    "SCORE_THRESHOLD",
+    "SEARCH_MODE",
+    "RERANK_MODEL",
+    "IDLE_TIMEOUT_SECONDS",
+    "GRAPH_DEPTH",
+    "SEED_TOP_K",
+    "BFS_TOP_K",
+    "SEED_THRESHOLD",
+    "WRITE_SEED_THRESHOLD",
+    "CHAT_MODEL",
+    "SYSTEM1_SHADOW",
+    "SYSTEM1_BASE_URL",
+    "SYSTEM1_MODEL",
+    "SYSTEM1_GUIDANCE",
+    "SYSTEM1_SEARCH_BOOST",
+    "SYSTEM1_MIN_CONFIDENCE",
+    "SYSTEM1_ASSIGN_TYPE",
+    "SYSTEM1_DECISION_LOG",
+    "CHUNK_SIZE",
+    "CHUNK_OVERLAP",
+    "SUMMARY_MAX_CHARS",
+    "CODE_GRAPH_ENABLED",
+    "CODE_GRAPH_MAX_FILE_BYTES",
+    "CODE_GRAPH_MAX_FILES",
+    "CODE_GRAPH_AUTO_REBUILD",
+    "CODE_GRAPH_MCP_URL",
+)
+_IWIKI_REMOTE_SCOPE_TEXT = """<!-- icodex:iwiki-remote-scope:start -->
+
+## Remote iwiki project scope
+
+Before the first wiki call, load `read`, `write`, `primary`, and optional `[specifications].mode` / `[code_graph].max_snapshot_age_seconds` from the project-root `.iwiki.toml`.
+Preserve the exact spelling and letter case of every configured domain name (never lowercase or casefold).
+Normalize only the scope representation (such as a scalar `write` into a list). Never pass raw TOML text, paths, `iwiki_id`, tokens, or other credentials.
+Call `wiki_bind` with the exact normalized `read`, `write`, `primary`, and `project_policy` (when configured), and confirm `wiki_status` reports `binding_source: session` before reading or mutating wiki pages.
+When `iwiki-local` is registered beside `iwiki-remote`, route Markdown, domain, and specification calls to `iwiki-remote` and local checkout code-graph calls (`wiki_code_index`, `wiki_code_status`, `wiki_code_search`, `wiki_code_context`) to `iwiki-local`.
+
+<!-- icodex:iwiki-remote-scope:end -->"""
 _PROVIDER_KEYS = (
     "name",
     "base_url",
@@ -43,6 +109,7 @@ class RouterPreset:
     model: str | None
     model_provider: str | None
     providers: dict[str, dict[str, Any]]
+    search_mode: str | None = None
 
     def to_thread_config(self) -> dict[str, Any]:
         """Return inline config dict suitable for app-server thread/start `config`."""
@@ -61,6 +128,48 @@ class RouterPreset:
             for key, val in pcfg.items():
                 args.extend(["-c", f"model_providers.{pid}.{key}={toml_lite.format_toml_value(val)}"])
         return args
+
+
+@dataclass(frozen=True)
+class SearchPolicy:
+    """Resolved session-only web search policy (mirrors lib/search/search.sh)."""
+
+    mode: str  # inherit | native | framework | disabled
+    web_search: str | None = None  # live | cached | disabled | None
+    framework_command: str | None = None
+    framework_env: dict[str, str] | None = None
+
+    def to_thread_config_patch(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Return (top_level_overrides, framework_search_mcp_entry_or_None)."""
+        top: dict[str, Any] = {}
+        if self.web_search is not None:
+            top["web_search"] = self.web_search
+        mcp_entry = None
+        if self.mode == "framework" and self.framework_command:
+            mcp_entry = {
+                "command": self.framework_command,
+                "env_vars": ["FRAMEWORK_WEBSEARCH_URL", "FRAMEWORK_WEBSEARCH_TOKEN"],
+            }
+        return top, mcp_entry
+
+    def to_cli_overrides(self) -> list[str]:
+        """Return `-c key=val` overrides suitable for `codex exec` fallback."""
+        args: list[str] = []
+        if self.web_search is not None:
+            args.extend(["-c", f"web_search={toml_lite.format_toml_value(self.web_search)}"])
+        if self.mode == "framework" and self.framework_command:
+            args.extend(
+                [
+                    "-c",
+                    f"mcp_servers.framework-search.command={toml_lite.format_toml_value(self.framework_command)}",
+                    "-c",
+                    'mcp_servers.framework-search.env_vars=["FRAMEWORK_WEBSEARCH_URL","FRAMEWORK_WEBSEARCH_TOKEN"]',
+                ]
+            )
+        return args
+
+    def extra_env(self) -> dict[str, str]:
+        return dict(self.framework_env) if self.framework_env else {}
 
 
 @contextlib.contextmanager
@@ -228,6 +337,127 @@ def _assert_not_in_tmp(path: Path) -> None:
         )
 
 
+def resolve_iwiki_child_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Map ICODEX_IWIKI_* secret wrappers to IWIKI_* for child processes (ambient IWIKI_* wins)."""
+    out: dict[str, str] = {}
+    for src_key, dst_key in _IWIKI_SECRET_ENV_MAP:
+        if not env.get(dst_key) and env.get(src_key):
+            out[dst_key] = env[src_key]
+    return out
+
+
+def _project_iwiki_uses_postgres(project_root: Path) -> bool:
+    toml_path = project_root / ".iwiki.toml"
+    if not toml_path.is_file():
+        return False
+    try:
+        parsed = toml_lite.load_file(toml_path)
+    except Exception:
+        return False
+    storage = parsed.get("storage")
+    return isinstance(storage, dict) and storage.get("type") == "postgres"
+
+
+def _strip_existing_iwiki_wiring(text: str) -> str:
+    out: list[str] = []
+    in_region = False
+    in_stale = False
+    for line in text.splitlines():
+        if line == _IWIKI_REGION_START:
+            in_region = True
+            continue
+        if line == _IWIKI_REGION_END:
+            in_region = False
+            continue
+        if in_region:
+            continue
+        if _IWIKI_STALE_HEADER_RE.match(line):
+            in_stale = True
+            continue
+        if line.startswith("["):
+            in_stale = False
+        if not in_stale:
+            out.append(line)
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def _render_iwiki_wiring(
+    project_root: Path,
+    env: Mapping[str, str],
+) -> tuple[str | None, bool, bool]:
+    """Build managed iwiki MCP blocks mirroring lib/iwiki/iwiki.sh:ensure_iwiki_wiring.
+
+    Returns (region_body_or_None, has_remote, has_local). Never creates .iwiki.toml.
+    """
+    remote_url = (env.get("ICODEX_IWIKI_REMOTE_URL") or "").strip()
+    remote_token = env.get("ICODEX_IWIKI_REMOTE_TOKEN") or env.get("IWIKI_REMOTE_TOKEN") or ""
+    remote_lines: list[str] = []
+    if remote_url and remote_token:
+        remote_lines = [
+            "[mcp_servers.iwiki-remote]",
+            f"url = {toml_lite.format_toml_value(remote_url)}",
+            'bearer_token_env_var = "IWIKI_REMOTE_TOKEN"',
+        ]
+
+    cmd = env.get("ICODEX_IWIKI_COMMAND") or shutil.which("iwiki-mcp") or ""
+    base_dir = env.get("ICODEX_IWIKI_BASE_DIR") or ""
+    llm_base_url = env.get("ICODEX_IWIKI_LLM_BASE_URL") or ""
+    llm_key = env.get("ICODEX_IWIKI_LLM_KEY") or env.get("IWIKI_LLM_KEY") or ""
+    db_password = env.get("ICODEX_IWIKI_DB_PASSWORD") or env.get("IWIKI_DB_PASSWORD") or ""
+    uses_postgres = _project_iwiki_uses_postgres(project_root)
+
+    local_ready = bool(cmd and llm_base_url and llm_key and str(project_root))
+    if local_ready:
+        if uses_postgres and not db_password:
+            local_ready = False
+        elif not uses_postgres and not base_dir:
+            local_ready = False
+
+    local_lines: list[str] = []
+    if local_ready:
+        server_name = "iwiki-local" if remote_lines else "iwiki"
+        local_lines = [
+            f"[mcp_servers.{server_name}]",
+            f"command = {toml_lite.format_toml_value(cmd)}",
+            f"env_vars = {toml_lite.format_toml_value(list(_IWIKI_ENV_VARS))}",
+            f"[mcp_servers.{server_name}.env]",
+        ]
+        if base_dir:
+            local_lines.append(f"IWIKI_BASE_DIR = {toml_lite.format_toml_value(base_dir)}")
+        local_lines.append(f"IWIKI_LLM_BASE_URL = {toml_lite.format_toml_value(llm_base_url)}")
+        local_lines.append(f"IWIKI_PROJECT_DIR = {toml_lite.format_toml_value(str(project_root))}")
+        for name in _IWIKI_OPTIONAL_VARS:
+            val = env.get(f"ICODEX_IWIKI_{name}")
+            if val:
+                local_lines.append(f"IWIKI_{name} = {toml_lite.format_toml_value(val)}")
+
+    blocks: list[str] = []
+    if remote_lines:
+        blocks.append("\n".join(remote_lines))
+    if local_lines:
+        blocks.append("\n".join(local_lines))
+    if not blocks:
+        return None, False, False
+    return "\n".join(blocks), bool(remote_lines), bool(local_lines)
+
+
+def iwiki_config_summary(env: Mapping[str, str], project_root: Path | None = None) -> dict[str, Any]:
+    """Return non-secret diagnostics describing whether iwiki MCP servers can be wired."""
+    remote_url = (env.get("ICODEX_IWIKI_REMOTE_URL") or "").strip()
+    remote_token = bool(env.get("ICODEX_IWIKI_REMOTE_TOKEN") or env.get("IWIKI_REMOTE_TOKEN"))
+    cmd = env.get("ICODEX_IWIKI_COMMAND") or shutil.which("iwiki-mcp") or ""
+    base_dir = bool(env.get("ICODEX_IWIKI_BASE_DIR"))
+    llm_base_url = bool(env.get("ICODEX_IWIKI_LLM_BASE_URL"))
+    llm_key = bool(env.get("ICODEX_IWIKI_LLM_KEY") or env.get("IWIKI_LLM_KEY"))
+    db_password = bool(env.get("ICODEX_IWIKI_DB_PASSWORD") or env.get("IWIKI_DB_PASSWORD"))
+    uses_postgres = _project_iwiki_uses_postgres(project_root) if project_root is not None else False
+    local_ready = bool(cmd and llm_base_url and llm_key and (db_password if uses_postgres else base_dir))
+    return {
+        "remote_configured": bool(remote_url and remote_token),
+        "local_configured": local_ready,
+    }
+
+
 def prepare_minimal_home(
     homes_dir: Path,
     shared_dir: Path,
@@ -262,14 +492,17 @@ def prepare_project_home(
     shared_dir: Path,
     cwd: Path,
     codex_bin: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> Path:
     """Prepare an opt-in project-context CODEX_HOME serialized with flock.
 
     Lives under $ICODEX_HOMES_DIR/_mcp/project/<name>-<hash>/ so it never
     clobbers a live interactive session's approval_policy/rules/caveman state,
     never auto-creates .iwiki.toml in target cwd, suppresses caveman & prompt.rules
-    conflicts, and stays outside /tmp so Linux bwrap sandboxing works cleanly.
+    conflicts, wires iwiki-remote/iwiki-local when ICODEX_IWIKI_* is configured,
+    and stays outside /tmp so Linux bwrap sandboxing works cleanly.
     """
+    eff_env: Mapping[str, str] = env if env is not None else {}
     project_root = _resolve_git_root(cwd)
     digest = hashlib.sha256(str(project_root).encode("utf-8")).hexdigest()[:12]
     home_id = f"{project_root.name or 'root'}-{digest}"
@@ -288,6 +521,14 @@ def prepare_project_home(
             rules_src = shared_dir / "rules"
         if rules_src.is_dir():
             _ensure_symlink(home_dir / "rules", rules_src)
+
+        # Symlink an ALREADY-EXISTING project .iwiki.toml without ever auto-creating one in cwd.
+        project_iwiki_toml = project_root / ".iwiki.toml"
+        home_iwiki_link = home_dir / ".iwiki.toml"
+        if project_iwiki_toml.is_file():
+            _ensure_symlink(home_iwiki_link, project_iwiki_toml)
+        elif home_iwiki_link.is_symlink() or home_iwiki_link.exists():
+            home_iwiki_link.unlink(missing_ok=True)
 
         # Sync config.toml from shared template while preserving any existing [projects.*] trust blocks
         config_path = home_dir / "config.toml"
@@ -330,6 +571,16 @@ def prepare_project_home(
         config_text = _ensure_project_trust_in_text(config_text, project_root)
         if cwd.resolve(strict=False) != project_root:
             config_text = _ensure_project_trust_in_text(config_text, cwd.resolve(strict=False))
+
+        # Wire [mcp_servers.iwiki-remote] and/or [mcp_servers.iwiki-local] from ICODEX_IWIKI_*
+        iwiki_body, has_remote_iwiki, _has_local_iwiki = _render_iwiki_wiring(project_root, eff_env)
+        if iwiki_body:
+            config_text = _strip_existing_iwiki_wiring(config_text)
+            config_text = (
+                config_text.rstrip("\n")
+                + "\n\n"
+                + f"{_IWIKI_REGION_START}\n{iwiki_body}\n{_IWIKI_REGION_END}\n"
+            )
         _write_if_changed(config_path, config_text)
 
         # Sync shared AGENTS.md without caveman region (suppress caveman compression conflicts)
@@ -341,6 +592,13 @@ def prepare_project_home(
                 "<!-- icodex:caveman:start -->",
                 "<!-- icodex:caveman:end -->",
             )
+            agents_text = _strip_section_region(
+                agents_text,
+                _IWIKI_REMOTE_SCOPE_START,
+                _IWIKI_REMOTE_SCOPE_END,
+            )
+            if has_remote_iwiki:
+                agents_text = agents_text.rstrip("\n") + "\n\n" + _IWIKI_REMOTE_SCOPE_TEXT + "\n"
             _write_if_changed(home_dir / "AGENTS.md", agents_text)
     return home_dir
 
@@ -363,6 +621,7 @@ def list_router_presets(shared_dir: Path, env: Mapping[str, str]) -> list[dict[s
             continue
         model = raw.get("model") if isinstance(raw.get("model"), str) else None
         model_provider = raw.get("model_provider") if isinstance(raw.get("model_provider"), str) else None
+        search_mode = raw.get("search_mode") if isinstance(raw.get("search_mode"), str) and raw.get("search_mode") else None
         providers_raw = raw.get("providers")
         env_keys: list[str] = []
         missing_env_keys: list[str] = []
@@ -388,6 +647,7 @@ def list_router_presets(shared_dir: Path, env: Mapping[str, str]) -> list[dict[s
                 "name": name,
                 "model": model,
                 "model_provider": model_provider,
+                "search_mode": search_mode,
                 "env_keys": env_keys,
                 "ready": len(missing_env_keys) == 0,
                 "missing_env_keys": missing_env_keys,
@@ -428,6 +688,11 @@ def resolve_router_preset(
         if isinstance(entry.get("model_provider"), str) and entry.get("model_provider")
         else None
     )
+    search_mode = (
+        entry.get("search_mode")
+        if isinstance(entry.get("search_mode"), str) and entry.get("search_mode")
+        else None
+    )
 
     providers: dict[str, dict[str, Any]] = {}
     providers_raw = entry.get("providers")
@@ -461,4 +726,178 @@ def resolve_router_preset(
         model=model,
         model_provider=model_provider,
         providers=providers,
+        search_mode=search_mode,
     )
+
+
+def _has_competing_framework_search(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    servers = node.get("mcp_servers")
+    if isinstance(servers, dict) and "framework-search" in servers:
+        return True
+    return any(_has_competing_framework_search(v) for v in node.values())
+
+
+def _validate_framework_search_url(raw_url: str) -> None:
+    try:
+        parsed = urlsplit(raw_url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise PolicyError(
+            "invalid_framework_search_config",
+            "Framework search requires a valid HTTPS /v1/websearch endpoint",
+        ) from exc
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path != "/v1/websearch"
+    ):
+        raise PolicyError(
+            "invalid_framework_search_config",
+            "Framework search requires a valid HTTPS /v1/websearch endpoint",
+        )
+
+
+def resolve_search_policy(
+    codex_home: Path,
+    env: Mapping[str, str],
+    *,
+    preset: RouterPreset | None = None,
+    requested_search_mode: str | None = None,
+    requested_web_search: str | None = None,
+) -> SearchPolicy:
+    """Resolve effective web search policy (pure Python 3.10 stdlib, zero tomllib).
+
+    Precedence:
+    1. Per-call `search_mode` / `web_search` overrides
+    2. Router preset `search_mode` (when routed and set, including explicit 'inherit')
+    3. `ICODEX_ROUTER_SEARCH_MODE` (when routed) or `ICODEX_SEARCH_MODE` (unrouted)
+    4. Default 'inherit'
+    """
+    if requested_search_mode is not None:
+        if not isinstance(requested_search_mode, str) or requested_search_mode not in SEARCH_MODES:
+            raise PolicyError(
+                "invalid_search_mode",
+                f"Invalid search_mode '{requested_search_mode}'; allowed: {', '.join(SEARCH_MODES)}",
+            )
+    if requested_web_search is not None:
+        if not isinstance(requested_web_search, str) or requested_web_search not in WEB_SEARCH_MODES:
+            raise PolicyError(
+                "invalid_arguments",
+                f"Invalid web_search '{requested_web_search}'; allowed: {', '.join(WEB_SEARCH_MODES)}",
+            )
+
+    # Check explicit per-call conflict between search_mode and web_search
+    if requested_search_mode is not None and requested_web_search is not None:
+        if requested_search_mode in ("framework", "disabled") and requested_web_search != "disabled":
+            raise PolicyError(
+                "search_mode_conflict",
+                f"search_mode='{requested_search_mode}' conflicts with web_search='{requested_web_search}'",
+            )
+        if requested_search_mode == "native" and requested_web_search == "disabled":
+            raise PolicyError(
+                "search_mode_conflict",
+                "search_mode='native' conflicts with web_search='disabled'",
+            )
+
+    if requested_search_mode is not None:
+        mode = requested_search_mode
+    elif requested_web_search is not None:
+        # Caller explicitly overrode native web_search without requesting framework-search
+        mode = "disabled" if requested_web_search == "disabled" else "native"
+    elif preset is not None:
+        mode = preset.search_mode if preset.search_mode else (env.get("ICODEX_ROUTER_SEARCH_MODE") or "inherit")
+    else:
+        mode = env.get("ICODEX_SEARCH_MODE") or "inherit"
+
+    if mode not in SEARCH_MODES:
+        raise PolicyError(
+            "invalid_search_mode",
+            f"Invalid launcher search mode '{mode}'; allowed: {', '.join(SEARCH_MODES)}",
+        )
+
+    if mode == "inherit":
+        return SearchPolicy(mode="inherit", web_search=requested_web_search)
+
+    # Non-inherit policy rejects competing [mcp_servers.framework-search] or default `profile` in config.toml
+    config_file = codex_home / "config.toml"
+    if config_file.is_file():
+        try:
+            parsed_cfg = toml_lite.load_file(config_file)
+        except Exception as exc:
+            raise PolicyError(
+                "search_config_conflict",
+                f"Search configuration cannot be validated in {config_file}",
+            ) from exc
+        if _has_competing_framework_search(parsed_cfg) or parsed_cfg.get("profile"):
+            raise PolicyError(
+                "search_config_conflict",
+                "Search configuration conflicts with launcher search mode (found framework-search or profile in config.toml)",
+            )
+
+    if mode == "disabled":
+        return SearchPolicy(mode="disabled", web_search="disabled")
+
+    if mode == "native":
+        ws_val = requested_web_search if requested_web_search in ("live", "cached") else "live"
+        return SearchPolicy(mode="native", web_search=ws_val)
+
+    # mode == "framework"
+    command = env.get("ICODEX_SEARCH_MCP_COMMAND") or ""
+    api_url = env.get("ICODEX_SEARCH_API_URL") or ""
+    env_key = env.get("ICODEX_SEARCH_API_ENV_KEY") or ""
+    token = env.get(env_key, "") if _ENV_KEY_RE.match(env_key) else ""
+    if (
+        not _ENV_KEY_RE.match(env_key)
+        or not token
+        or not command.startswith("/")
+        or not os.path.isfile(command)
+        or not os.access(command, os.X_OK)
+        or not api_url
+    ):
+        raise PolicyError(
+            "invalid_framework_search_config",
+            "Framework search requires executable ICODEX_SEARCH_MCP_COMMAND, valid ICODEX_SEARCH_API_URL, and populated ICODEX_SEARCH_API_ENV_KEY",
+        )
+    _validate_framework_search_url(api_url)
+    return SearchPolicy(
+        mode="framework",
+        web_search="disabled",
+        framework_command=command,
+        framework_env={
+            "FRAMEWORK_WEBSEARCH_URL": api_url,
+            "FRAMEWORK_WEBSEARCH_TOKEN": token,
+        },
+    )
+
+
+def search_config_summary(env: Mapping[str, str]) -> dict[str, Any]:
+    """Return non-secret diagnostics for configured search policy."""
+    command = env.get("ICODEX_SEARCH_MCP_COMMAND") or ""
+    api_url = env.get("ICODEX_SEARCH_API_URL") or ""
+    env_key = env.get("ICODEX_SEARCH_API_ENV_KEY") or ""
+    token_set = bool(_ENV_KEY_RE.match(env_key) and env.get(env_key))
+    url_ok = False
+    if api_url:
+        try:
+            _validate_framework_search_url(api_url)
+            url_ok = True
+        except PolicyError:
+            url_ok = False
+    framework_ready = bool(
+        command.startswith("/")
+        and os.path.isfile(command)
+        and os.access(command, os.X_OK)
+        and url_ok
+        and token_set
+    )
+    return {
+        "search_mode": env.get("ICODEX_SEARCH_MODE") or "inherit",
+        "router_search_mode": env.get("ICODEX_ROUTER_SEARCH_MODE") or "inherit",
+        "framework_search_ready": framework_ready,
+    }

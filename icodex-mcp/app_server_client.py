@@ -75,6 +75,7 @@ class TurnCollector:
     turn_id: str | None = None
     progress_cb: ProgressCallback | None = None
     delta_chunks: list[str] = field(default_factory=list)
+    final_delta_chunks: list[str] = field(default_factory=list)
     completed_agent_messages: list[str] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
@@ -83,6 +84,13 @@ class TurnCollector:
     terminal_turn: dict[str, Any] | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     progress_steps: int = 0
+    _explicit_commentary_messages: list[str] = field(default_factory=list)
+    _final_answer_messages: list[str] = field(default_factory=list)
+    _non_commentary_messages: list[str] = field(default_factory=list)
+    _after_last_non_agent_messages: list[str] = field(default_factory=list)
+    _had_non_agent_after_agent: bool = False
+    _item_phases: dict[str, str] = field(default_factory=dict)
+    _recorded_item_ids: set[str] = field(default_factory=set)
     _progress_queue: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     _progress_pump: asyncio.Task[None] | None = None
 
@@ -95,10 +103,67 @@ class TurnCollector:
         return ""
 
     @property
-    def final_text(self) -> str:
+    def all_text(self) -> str:
         if self.completed_agent_messages:
             return "\n\n".join(self.completed_agent_messages)
         return "".join(self.delta_chunks)
+
+    @property
+    def commentary(self) -> list[str]:
+        if self._final_answer_messages:
+            return list(self._explicit_commentary_messages)
+        if (
+            self._non_commentary_messages
+            and self._had_non_agent_after_agent
+            and self._after_last_non_agent_messages
+        ):
+            cut = len(self._non_commentary_messages) - len(self._after_last_non_agent_messages)
+            return list(self._explicit_commentary_messages) + list(self._non_commentary_messages[:cut])
+        return list(self._explicit_commentary_messages)
+
+    @property
+    def final_text(self) -> str:
+        if self._final_answer_messages:
+            return "\n\n".join(self._final_answer_messages)
+        if self._non_commentary_messages:
+            if self._had_non_agent_after_agent and self._after_last_non_agent_messages:
+                return "\n\n".join(self._after_last_non_agent_messages)
+            return "\n\n".join(self._non_commentary_messages)
+        if self.final_delta_chunks:
+            return "".join(self.final_delta_chunks)
+        if self.delta_chunks:
+            return "".join(self.delta_chunks)
+        if self._explicit_commentary_messages:
+            return "\n\n".join(self._explicit_commentary_messages)
+        return ""
+
+    def _record_completed_item(self, item: dict[str, Any]) -> None:
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id:
+            if item_id in self._recorded_item_ids:
+                return
+            self._recorded_item_ids.add(item_id)
+        self.items.append(item)
+        itype = item.get("type")
+        if itype in ("agentMessage", "agent_message"):
+            text = item.get("text")
+            phase = item.get("phase")
+            if phase is None and isinstance(item_id, str):
+                phase = self._item_phases.get(item_id)
+            if isinstance(text, str) and text:
+                self.completed_agent_messages.append(text)
+                if phase == "commentary":
+                    self._explicit_commentary_messages.append(text)
+                else:
+                    self._non_commentary_messages.append(text)
+                    self._after_last_non_agent_messages.append(text)
+                    if phase == "final_answer":
+                        self._final_answer_messages.append(text)
+            return
+        if itype not in ("userMessage", "user_message", "reasoning"):
+            if self._non_commentary_messages:
+                self._had_non_agent_after_agent = True
+                self._after_last_non_agent_messages.clear()
 
     def handle_notification(self, method: str, params: dict[str, Any]) -> None:
         if self.turn_id is not None:
@@ -112,6 +177,9 @@ class TurnCollector:
             delta = params.get("delta")
             if isinstance(delta, str) and delta:
                 self.delta_chunks.append(delta)
+                item_id = params.get("itemId")
+                if not (isinstance(item_id, str) and self._item_phases.get(item_id) == "commentary"):
+                    self.final_delta_chunks.append(delta)
                 self.progress_steps += 1
                 self._emit_progress("delta", {"delta": delta, "partial_length": len(self.partial_text)})
             return
@@ -119,6 +187,10 @@ class TurnCollector:
         if method == "item/started":
             item = params.get("item")
             if isinstance(item, dict):
+                item_id = item.get("id")
+                phase = item.get("phase")
+                if isinstance(item_id, str) and item_id and isinstance(phase, str) and phase:
+                    self._item_phases[item_id] = phase
                 self.progress_steps += 1
                 self._emit_progress("item_started", {"item_type": item.get("type", "unknown")})
             return
@@ -126,14 +198,9 @@ class TurnCollector:
         if method == "item/completed":
             item = params.get("item")
             if isinstance(item, dict):
-                self.items.append(item)
-                itype = item.get("type")
-                if itype == "agentMessage":
-                    text = item.get("text")
-                    if isinstance(text, str) and text:
-                        self.completed_agent_messages.append(text)
+                self._record_completed_item(item)
                 self.progress_steps += 1
-                self._emit_progress("item_completed", {"item_type": itype or "unknown"})
+                self._emit_progress("item_completed", {"item_type": item.get("type", "unknown")})
             return
 
         if method == "thread/tokenUsage/updated":
@@ -151,6 +218,17 @@ class TurnCollector:
             turn = params.get("turn")
             if isinstance(turn, dict):
                 self.terminal_turn = turn
+                turn_items = turn.get("items")
+                if isinstance(turn_items, list):
+                    had_prior_items = bool(self.items)
+                    for item in turn_items:
+                        if not isinstance(item, dict):
+                            continue
+                        item_id = item.get("id")
+                        if isinstance(item_id, str) and item_id:
+                            self._record_completed_item(item)
+                        elif not had_prior_items:
+                            self._record_completed_item(item)
             else:
                 self.terminal_turn = {"id": self.turn_id or "", "status": "completed"}
             self.done.set()

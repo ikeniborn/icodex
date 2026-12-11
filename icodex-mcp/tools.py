@@ -20,10 +20,18 @@ from typing import Any, Callable, Mapping
 from version import __version__
 from app_server_client import AppServerError, AppServerPool, TurnCollector
 from homes import (
+    IWIKI_SERVER_NAMES,
+    SEARCH_MODES,
+    WEB_SEARCH_MODES,
+    SearchPolicy,
+    iwiki_config_summary,
     list_router_presets,
     prepare_minimal_home,
     prepare_project_home,
+    resolve_iwiki_child_env,
     resolve_router_preset,
+    resolve_search_policy,
+    search_config_summary,
 )
 from jobs import CancelHook, Job, JobManager, ProgressSender
 from security import (
@@ -98,6 +106,11 @@ class RuntimeContext:
             secrets.append(self.security.auth_token)
         for key, val in self.base_env.items():
             if any(tok in key for tok in ("TOKEN", "KEY", "PASSWORD", "SECRET")) and val:
+                secrets.append(val)
+        search_key_name = self.base_env.get("ICODEX_SEARCH_API_ENV_KEY")
+        if search_key_name and self.base_env.get(search_key_name):
+            val = self.base_env[search_key_name]
+            if val not in secrets:
                 secrets.append(val)
         return tuple(secrets)
 
@@ -189,6 +202,34 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "disable_nested_mcp": {
                         "type": "boolean",
                         "description": "Disable nested MCP servers configured in project context (default true).",
+                    },
+                    "enable_iwiki": {
+                        "type": "boolean",
+                        "description": (
+                            "Explicitly enable or disable iwiki MCP servers (iwiki-remote/iwiki-local/iwiki) "
+                            "when context_profile='project' (uses target <cwd>/.iwiki.toml without creating it)."
+                        ),
+                    },
+                    "search_mode": {
+                        "type": "string",
+                        "enum": list(SEARCH_MODES),
+                        "description": (
+                            "Web search policy override: inherit | native | framework | disabled "
+                            "(overrides router preset search_mode and ICODEX_*_SEARCH_MODE)."
+                        ),
+                    },
+                    "web_search": {
+                        "type": "string",
+                        "enum": list(WEB_SEARCH_MODES),
+                        "description": "Native Codex web_search override: live | cached | disabled.",
+                    },
+                    "images": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional local image file paths (validated against --allowed-root) or "
+                            "http(s)/data:image URLs attached to the turn."
+                        ),
                     },
                     "developer_instructions": {
                         "type": "string",
@@ -312,6 +353,24 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "enum": list(CONTEXT_PROFILES),
                         "description": "CODEX_HOME profile (default minimal).",
                     },
+                    "disable_nested_mcp": {
+                        "type": "boolean",
+                        "description": "Disable nested MCP servers configured in project context (default true).",
+                    },
+                    "enable_iwiki": {
+                        "type": "boolean",
+                        "description": "Explicitly enable or disable iwiki MCP servers when context_profile='project'.",
+                    },
+                    "search_mode": {
+                        "type": "string",
+                        "enum": list(SEARCH_MODES),
+                        "description": "Web search policy override: inherit | native | framework | disabled.",
+                    },
+                    "web_search": {
+                        "type": "string",
+                        "enum": list(WEB_SEARCH_MODES),
+                        "description": "Native Codex web_search override: live | cached | disabled.",
+                    },
                     "thread_id": {
                         "type": "string",
                         "description": "Optional existing thread ID to attach the review to.",
@@ -332,6 +391,9 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "topic": {"type": "string", "description": "Lowercase kebab-case profile topic."},
                     "task_id": {"type": "string", "description": "Task identifier inside docs/profiles/<topic>.yaml."},
                     "cwd": {"type": "string", "description": "Target repository root directory."},
+                    "model": {"type": "string", "description": "Optional model override (overrides manifest/preset default)."},
+                    "reasoning_effort": {"type": "string", "description": "Optional reasoning effort override (overrides manifest default)."},
+                    "router_preset": {"type": "string", "description": "Optional router.toml preset name (model + inline provider)."},
                     "timeout_seconds": {"type": "number", "minimum": 0.1},
                     "async_mode": {"type": "boolean"},
                 },
@@ -348,6 +410,9 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 {
                     "topic": {"type": "string", "description": "Lowercase kebab-case profile topic."},
                     "cwd": {"type": "string", "description": "Target repository root directory."},
+                    "model": {"type": "string", "description": "Optional model override applied to routed tasks."},
+                    "reasoning_effort": {"type": "string", "description": "Optional reasoning effort override applied to routed tasks."},
+                    "router_preset": {"type": "string", "description": "Optional router.toml preset name (model + inline provider)."},
                     "timeout_seconds": {"type": "number", "minimum": 0.1},
                     "async_mode": {"type": "boolean"},
                 },
@@ -373,17 +438,17 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "icodex_threads",
-            "description": "List, read, or archive Codex threads in the selected context profile.",
+            "description": "List, read, archive, or delete Codex threads in the selected context profile.",
             "inputSchema": _flat_schema(
                 {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "read", "archive"],
+                        "enum": ["list", "read", "archive", "delete"],
                         "description": "Thread operation to perform (default list).",
                     },
                     "thread_id": {
                         "type": "string",
-                        "description": "Thread ID (required for action=read or action=archive).",
+                        "description": "Thread ID (required for action=read, action=archive, or action=delete).",
                     },
                     "include_turns": {
                         "type": "boolean",
@@ -429,6 +494,25 @@ def get_tool_definitions() -> list[dict[str, Any]]:
             ),
         },
         {
+            "name": "icodex_job_steer",
+            "description": (
+                "Steer an active running App Server job via turn/steer (appends new instructions "
+                "or images to the in-flight turn without cancelling it)."
+            ),
+            "inputSchema": _flat_schema(
+                {
+                    "job_id": {"type": "string", "description": "Active running job_id to steer."},
+                    "prompt": {"type": "string", "description": "Steering instructions to inject into the active turn."},
+                    "images": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional local image file paths or http(s)/data:image URLs for steering input.",
+                    },
+                },
+                required=["job_id", "prompt"],
+            ),
+        },
+        {
             "name": "icodex_status",
             "description": "Return icodex MCP server diagnostics, policy limits, binary version, pooled processes, jobs, and router presets.",
             "inputSchema": _flat_schema({}),
@@ -436,15 +520,48 @@ def get_tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
+def _parse_optional_bool(raw: Any, name: str) -> bool | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise PolicyError("invalid_arguments", f"'{name}' must be a boolean")
+    return raw
+
+
+def _parse_optional_str(raw: Any, name: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise PolicyError("invalid_arguments", f"'{name}' must be a string")
+    return raw if raw else None
+
+
+def _parse_structured_output(output_schema: dict[str, Any] | None, final_text: str) -> tuple[bool, Any]:
+    if output_schema is None:
+        return False, None
+    candidate = final_text.strip()
+    if not candidate:
+        return False, None
+    try:
+        return True, json.loads(candidate)
+    except json.JSONDecodeError:
+        return False, None
+
+
 def _prepare_home(ctx: RuntimeContext, profile: str, cwd: Path) -> Path:
     if profile == "minimal":
         return prepare_minimal_home(ctx.homes_dir, ctx.shared_dir, ctx.codex_bin)
     if profile == "project":
-        return prepare_project_home(ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin)
+        return prepare_project_home(ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin, env=ctx.base_env)
     raise PolicyError("invalid_context_profile", f"Unsupported context profile: {profile}")
 
 
-def _collect_nested_mcp_disable_overrides(codex_home: Path) -> dict[str, dict[str, bool]]:
+def _collect_nested_mcp_disable_overrides(
+    codex_home: Path,
+    *,
+    disable_nested_mcp: bool = True,
+    enable_iwiki: bool | None = None,
+) -> dict[str, dict[str, bool]]:
     config_file = codex_home / "config.toml"
     overrides: dict[str, dict[str, bool]] = {}
     if not config_file.is_file():
@@ -454,10 +571,33 @@ def _collect_nested_mcp_disable_overrides(codex_home: Path) -> dict[str, dict[st
     except Exception:
         return overrides
     mcp_servers = parsed.get("mcp_servers")
-    if isinstance(mcp_servers, dict):
-        for name in mcp_servers:
-            overrides[str(name)] = {"enabled": False}
+    if not isinstance(mcp_servers, dict):
+        return overrides
+    for raw_name in mcp_servers:
+        name = str(raw_name)
+        is_iwiki = name in IWIKI_SERVER_NAMES
+        if is_iwiki and enable_iwiki is True:
+            continue
+        if is_iwiki and enable_iwiki is False:
+            overrides[name] = {"enabled": False}
+            continue
+        if disable_nested_mcp:
+            overrides[name] = {"enabled": False}
     return overrides
+
+
+def _build_child_extra_env(
+    ctx: RuntimeContext,
+    *,
+    profile: str,
+    search_policy: SearchPolicy | None = None,
+) -> dict[str, str]:
+    extra = ctx.security.child_recursion_env()
+    if profile == "project":
+        extra.update(resolve_iwiki_child_env(ctx.base_env))
+    if search_policy is not None:
+        extra.update(search_policy.extra_env())
+    return extra
 
 
 def _build_thread_config(
@@ -467,6 +607,8 @@ def _build_thread_config(
     *,
     preset_config: dict[str, Any] | None,
     disable_nested_mcp: bool,
+    enable_iwiki: bool | None = None,
+    search_policy: SearchPolicy | None = None,
 ) -> dict[str, Any]:
     cfg: dict[str, Any] = {}
     if preset_config:
@@ -475,10 +617,22 @@ def _build_thread_config(
     pii_url = ctx.base_env.get("ICODEX_APP_SERVER_OPENAI_BASE_URL")
     if pii_url and "model_providers" not in cfg:
         cfg["openai_base_url"] = pii_url
-    if profile == "project" and disable_nested_mcp:
-        disabled = _collect_nested_mcp_disable_overrides(codex_home)
+    mcp_cfg: dict[str, Any] = {}
+    if profile == "project":
+        disabled = _collect_nested_mcp_disable_overrides(
+            codex_home,
+            disable_nested_mcp=disable_nested_mcp,
+            enable_iwiki=enable_iwiki,
+        )
         if disabled:
-            cfg["mcp_servers"] = disabled
+            mcp_cfg.update(disabled)
+    if search_policy is not None:
+        top_patch, framework_mcp = search_policy.to_thread_config_patch()
+        cfg.update(top_patch)
+        if framework_mcp is not None:
+            mcp_cfg["framework-search"] = framework_mcp
+    if mcp_cfg:
+        cfg["mcp_servers"] = mcp_cfg
     return cfg
 
 
@@ -565,6 +719,7 @@ async def _run_via_app_server(
     job: Job,
     *,
     prompt: str,
+    image_inputs: list[dict[str, str]],
     run_cwd: Path,
     codex_home: Path,
     profile: str,
@@ -575,13 +730,14 @@ async def _run_via_app_server(
     reasoning_effort: str | None,
     model_provider: str | None,
     thread_config: dict[str, Any],
+    search_policy: SearchPolicy,
     thread_id: str | None,
     fork_from_thread_id: str | None,
     ephemeral: bool,
     developer_instructions: str | None,
     output_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    extra_env = ctx.security.child_recursion_env()
+    extra_env = _build_child_extra_env(ctx, profile=profile, search_policy=search_policy)
     proc = await ctx.pool.acquire(codex_home, run_cwd, ctx.base_env, extra_env)
 
     common_thread_params: dict[str, Any] = {
@@ -640,9 +796,10 @@ async def _run_via_app_server(
     proc.active_turns += 1
 
     try:
+        turn_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}, *image_inputs]
         turn_params: dict[str, Any] = {
             "threadId": active_thread_id,
-            "input": [{"type": "text", "text": prompt}],
+            "input": turn_input,
             "cwd": str(run_cwd),
             "approvalPolicy": "never",
             "sandboxPolicy": build_sandbox_policy(
@@ -670,20 +827,46 @@ async def _run_via_app_server(
         job.turn_id = active_turn_id
 
         async def _cancel_turn() -> None:
-            if active_turn_id and proc.is_alive:
+            current_turn_id = job.turn_id or active_turn_id
+            if current_turn_id and proc.is_alive:
                 with contextlib.suppress(Exception):
                     await proc.request(
                         "turn/interrupt",
-                        {"threadId": active_thread_id, "turnId": active_turn_id},
+                        {"threadId": active_thread_id, "turnId": current_turn_id},
                         timeout=5.0,
                     )
 
+        async def _steer_turn(user_input: list[dict[str, Any]]) -> dict[str, Any]:
+            current_turn_id = job.turn_id or active_turn_id
+            if not current_turn_id or not proc.is_alive:
+                raise PolicyError(
+                    "job_not_steerable",
+                    f"Job '{job.job_id}' does not have an active App Server turn",
+                )
+            resp = await proc.request(
+                "turn/steer",
+                {
+                    "threadId": active_thread_id,
+                    "expectedTurnId": current_turn_id,
+                    "input": user_input,
+                },
+                timeout=15.0,
+            )
+            new_turn_id = resp.get("turnId")
+            if isinstance(new_turn_id, str) and new_turn_id:
+                job.turn_id = new_turn_id
+                collector.turn_id = new_turn_id
+            return resp
+
         job.cancel_hook = _cancel_turn
+        job.steer_hook = _steer_turn
         job.started_event.set()
 
         await collector.done.wait()
         await collector.flush_progress()
-        job.partial_text = collector.final_text
+        clean_final = collector.final_text
+        commentary = collector.commentary
+        job.partial_text = clean_final
         terminal = collector.terminal_turn or {}
         turn_status = str(terminal.get("status") or "completed")
 
@@ -691,16 +874,23 @@ async def _run_via_app_server(
             "status": turn_status,
             "backend": "app-server",
             "thread_id": active_thread_id,
-            "turn_id": active_turn_id or terminal.get("id"),
-            "text": collector.final_text,
+            "turn_id": job.turn_id or active_turn_id or terminal.get("id"),
+            "text": clean_final,
+            "final_text": clean_final,
             "model": thread_resp.get("model") or model,
             "model_provider": thread_resp.get("modelProvider") or model_provider,
             "reasoning_effort": reasoning_effort or thread_resp.get("reasoningEffort"),
             "sandbox": sandbox_mode,
             "context_profile": profile,
+            "search_mode": search_policy.mode,
             "cwd": str(run_cwd),
             "declined_server_requests": collector.declined_requests,
         }
+        if commentary:
+            res["commentary"] = commentary
+        has_structured, structured_val = _parse_structured_output(output_schema, clean_final)
+        if has_structured:
+            res["structured_output"] = structured_val
         if collector.token_usage:
             res["token_usage"] = collector.token_usage
         if terminal.get("error"):
@@ -709,6 +899,7 @@ async def _run_via_app_server(
             res["error"] = collector.errors[-1]
         return res
     finally:
+        job.steer_hook = None
         proc.active_turns = max(0, proc.active_turns - 1)
         proc.detach_collector(active_thread_id, collector)
 
@@ -718,6 +909,7 @@ async def _run_via_exec_fallback(
     job: Job,
     *,
     prompt: str,
+    image_inputs: list[dict[str, str]],
     run_cwd: Path,
     codex_home: Path,
     profile: str,
@@ -727,8 +919,10 @@ async def _run_via_exec_fallback(
     model: str | None,
     reasoning_effort: str | None,
     preset_cli_overrides: list[str],
+    search_policy: SearchPolicy,
     ephemeral: bool,
     disable_nested_mcp: bool,
+    enable_iwiki: bool | None,
     developer_instructions: str | None,
     output_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -752,12 +946,17 @@ async def _run_via_exec_fallback(
             cmd.extend(["--add-dir", extra_root])
         if network_access:
             cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
-    if profile == "project" and disable_nested_mcp:
-        for mcp_name in _collect_nested_mcp_disable_overrides(codex_home):
+    if profile == "project":
+        for mcp_name in _collect_nested_mcp_disable_overrides(
+            codex_home,
+            disable_nested_mcp=disable_nested_mcp,
+            enable_iwiki=enable_iwiki,
+        ):
             key = mcp_name if re.match(r"^[A-Za-z0-9_-]+$", mcp_name) else toml_lite.format_toml_value(mcp_name)
             cmd.extend(["-c", f"mcp_servers.{key}.enabled=false"])
-    # Apply router preset overrides first so explicit model/effort flags always win
+    # Apply router preset & search policy overrides before explicit model/effort flags
     cmd.extend(preset_cli_overrides)
+    cmd.extend(search_policy.to_cli_overrides())
     if model:
         cmd.extend(["-m", model])
     if reasoning_effort:
@@ -767,6 +966,9 @@ async def _run_via_exec_fallback(
     pii_url = ctx.base_env.get("ICODEX_APP_SERVER_OPENAI_BASE_URL")
     if pii_url and not preset_cli_overrides:
         cmd.extend(["-c", f"openai_base_url={toml_lite.format_toml_value(pii_url)}"])
+
+    for img in image_inputs:
+        cmd.extend(["--image", img["path"]])
 
     schema_tmp_path: Path | None = None
     if output_schema is not None:
@@ -783,7 +985,7 @@ async def _run_via_exec_fallback(
     proc_env = dict(ctx.base_env)
     proc_env["CODEX_HOME"] = str(codex_home)
     proc_env.pop("ICODEX_CAVEMAN_MODE", None)
-    proc_env.update(ctx.security.child_recursion_env())
+    proc_env.update(_build_child_extra_env(ctx, profile=profile, search_policy=search_policy))
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -799,7 +1001,7 @@ async def _run_via_exec_fallback(
         job.cancel_hook = lambda: _terminate_subprocess(proc)
         job.started_event.set()
 
-        messages: list[str] = []
+        exec_collector = TurnCollector(thread_id="exec")
         raw_lines: list[str] = []
         errors: list[str] = []
         thread_id: str | None = None
@@ -828,11 +1030,10 @@ async def _run_via_exec_fallback(
                 ev_type = ev.get("type")
                 if ev_type == "item.completed":
                     item = ev.get("item")
-                    if isinstance(item, dict) and item.get("type") in ("agent_message", "agentMessage"):
-                        text = item.get("text")
-                        if isinstance(text, str) and text:
-                            messages.append(text)
-                            job.partial_text = "\n\n".join(messages)
+                    if isinstance(item, dict):
+                        exec_collector._record_completed_item(item)
+                        if item.get("type") in ("agent_message", "agentMessage"):
+                            job.partial_text = exec_collector.partial_text
                             await job.emit_progress(f"exec_message len={len(job.partial_text)}")
                 elif ev_type == "error":
                     msg = ev.get("message") or str(ev)
@@ -851,20 +1052,28 @@ async def _run_via_exec_fallback(
 
         await asyncio.gather(_read_stdout(), _read_stderr())
         rc = await proc.wait()
-        final_text = "\n\n".join(messages) if messages else "\n".join(raw_lines)
+        clean_final = exec_collector.final_text if exec_collector.completed_agent_messages else "\n".join(raw_lines)
+        commentary = exec_collector.commentary
         status = "completed" if rc == 0 else "failed"
         res: dict[str, Any] = {
             "status": status,
             "backend": "exec",
             "exit_code": rc,
             "thread_id": thread_id,
-            "text": final_text,
+            "text": clean_final,
+            "final_text": clean_final,
             "model": model,
             "reasoning_effort": reasoning_effort,
             "sandbox": sandbox_mode,
             "context_profile": profile,
+            "search_mode": search_policy.mode,
             "cwd": str(run_cwd),
         }
+        if commentary:
+            res["commentary"] = commentary
+        has_structured, structured_val = _parse_structured_output(output_schema, clean_final)
+        if has_structured:
+            res["structured_output"] = structured_val
         stderr_str = ctx.redact(stderr_bytes.decode("utf-8", errors="replace").strip())
         if stderr_str:
             res["stderr"] = stderr_str
@@ -896,9 +1105,16 @@ async def handle_icodex_run(
     profile = ctx.security.resolve_context_profile(args.get("context_profile"))
     network_access = bool(args.get("network_access", False))
     writable_roots = ctx.security.validate_writable_roots(args.get("writable_roots"), cwd)
+    image_inputs = ctx.security.validate_images(args.get("images"), cwd)
     backend = str(args.get("backend") or "app-server")
     if backend not in ("app-server", "exec"):
         raise PolicyError("invalid_arguments", f"Invalid backend '{backend}'; want app-server|exec")
+
+    if backend == "exec" and any(item.get("type") != "localImage" for item in image_inputs):
+        raise PolicyError(
+            "invalid_arguments",
+            "Remote/data image URLs require backend='app-server'; backend='exec' supports local image files only",
+        )
 
     thread_id = args.get("thread_id")
     fork_from_thread_id = args.get("fork_from_thread_id")
@@ -907,21 +1123,24 @@ async def handle_icodex_run(
     if backend == "exec" and (thread_id or fork_from_thread_id):
         raise PolicyError("invalid_arguments", "thread_id/fork_from_thread_id requires backend='app-server'")
 
-    explicit_model = args.get("model") if isinstance(args.get("model"), str) and args.get("model") else None
-    reasoning_effort = (
-        args.get("reasoning_effort")
-        if isinstance(args.get("reasoning_effort"), str) and args.get("reasoning_effort")
-        else None
-    )
-    router_preset_name = args.get("router_preset")
+    explicit_model = _parse_optional_str(args.get("model"), "model")
+    reasoning_effort = _parse_optional_str(args.get("reasoning_effort"), "reasoning_effort")
+    router_preset_name = _parse_optional_str(args.get("router_preset"), "router_preset")
     preset = None
-    if isinstance(router_preset_name, str) and router_preset_name:
+    if router_preset_name:
         preset = resolve_router_preset(ctx.shared_dir, router_preset_name, ctx.base_env)
 
     effective_model = explicit_model or (preset.model if preset else None)
     effective_provider = preset.model_provider if preset else None
     ephemeral = bool(args.get("ephemeral", False))
     disable_nested_mcp = bool(args.get("disable_nested_mcp", True))
+    enable_iwiki = _parse_optional_bool(args.get("enable_iwiki"), "enable_iwiki")
+    if enable_iwiki is True and profile != "project":
+        raise PolicyError("invalid_arguments", "'enable_iwiki=true' requires context_profile='project'")
+
+    requested_search_mode = _parse_optional_str(args.get("search_mode"), "search_mode")
+    requested_web_search = _parse_optional_str(args.get("web_search"), "web_search")
+
     developer_instructions = (
         args.get("developer_instructions")
         if isinstance(args.get("developer_instructions"), str)
@@ -949,12 +1168,21 @@ async def handle_icodex_run(
 
     try:
         codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, run_cwd)
+        search_policy = resolve_search_policy(
+            codex_home,
+            ctx.base_env,
+            preset=preset,
+            requested_search_mode=requested_search_mode,
+            requested_web_search=requested_web_search,
+        )
         thread_config = _build_thread_config(
             ctx,
             codex_home,
             profile,
             preset_config=preset.to_thread_config() if preset else None,
             disable_nested_mcp=disable_nested_mcp,
+            enable_iwiki=enable_iwiki,
+            search_policy=search_policy,
         )
     except BaseException:
         if use_worktree and not keep_worktree and repo_root is not None and wt_path is not None and wt_branch is not None:
@@ -968,6 +1196,7 @@ async def handle_icodex_run(
                     ctx,
                     job,
                     prompt=prompt,
+                    image_inputs=image_inputs,
                     run_cwd=run_cwd,
                     codex_home=codex_home,
                     profile=profile,
@@ -977,8 +1206,10 @@ async def handle_icodex_run(
                     model=effective_model,
                     reasoning_effort=reasoning_effort,
                     preset_cli_overrides=preset.to_cli_overrides() if preset else [],
+                    search_policy=search_policy,
                     ephemeral=ephemeral,
                     disable_nested_mcp=disable_nested_mcp,
+                    enable_iwiki=enable_iwiki,
                     developer_instructions=developer_instructions,
                     output_schema=output_schema,
                 )
@@ -987,6 +1218,7 @@ async def handle_icodex_run(
                     ctx,
                     job,
                     prompt=prompt,
+                    image_inputs=image_inputs,
                     run_cwd=run_cwd,
                     codex_home=codex_home,
                     profile=profile,
@@ -997,6 +1229,7 @@ async def handle_icodex_run(
                     reasoning_effort=reasoning_effort,
                     model_provider=effective_provider,
                     thread_config=thread_config,
+                    search_policy=search_policy,
                     thread_id=thread_id,
                     fork_from_thread_id=fork_from_thread_id,
                     ephemeral=ephemeral,
@@ -1021,6 +1254,7 @@ async def handle_icodex_run(
             "router_preset": router_preset_name,
             "sandbox": sandbox_mode,
             "context_profile": profile,
+            "search_mode": search_policy.mode,
             "backend": backend,
         },
         runner=_runner,
@@ -1144,35 +1378,45 @@ async def handle_icodex_review(
     else:
         raise PolicyError("invalid_arguments", f"Invalid target_type: {target_type}")
 
-    explicit_model = args.get("model") if isinstance(args.get("model"), str) and args.get("model") else None
-    reasoning_effort = (
-        args.get("reasoning_effort")
-        if isinstance(args.get("reasoning_effort"), str) and args.get("reasoning_effort")
-        else None
-    )
-    router_preset_name = args.get("router_preset")
+    explicit_model = _parse_optional_str(args.get("model"), "model")
+    reasoning_effort = _parse_optional_str(args.get("reasoning_effort"), "reasoning_effort")
+    router_preset_name = _parse_optional_str(args.get("router_preset"), "router_preset")
     preset = None
-    if isinstance(router_preset_name, str) and router_preset_name:
+    if router_preset_name:
         preset = resolve_router_preset(ctx.shared_dir, router_preset_name, ctx.base_env)
     effective_model = explicit_model or (preset.model if preset else None)
     effective_provider = preset.model_provider if preset else None
+    disable_nested_mcp = bool(args.get("disable_nested_mcp", True))
+    enable_iwiki = _parse_optional_bool(args.get("enable_iwiki"), "enable_iwiki")
+    if enable_iwiki is True and profile != "project":
+        raise PolicyError("invalid_arguments", "'enable_iwiki=true' requires context_profile='project'")
+    requested_search_mode = _parse_optional_str(args.get("search_mode"), "search_mode")
+    requested_web_search = _parse_optional_str(args.get("web_search"), "web_search")
     timeout_seconds = _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout)
     async_mode = bool(args.get("async_mode", False))
     codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
+    search_policy = resolve_search_policy(
+        codex_home,
+        ctx.base_env,
+        preset=preset,
+        requested_search_mode=requested_search_mode,
+        requested_web_search=requested_web_search,
+    )
     thread_config = _build_thread_config(
         ctx,
         codex_home,
         profile,
         preset_config=preset.to_thread_config() if preset else None,
-        disable_nested_mcp=True,
+        disable_nested_mcp=disable_nested_mcp,
+        enable_iwiki=enable_iwiki,
+        search_policy=search_policy,
     )
     if reasoning_effort:
         thread_config["model_reasoning_effort"] = reasoning_effort
 
     async def _runner(job: Job) -> dict[str, Any]:
-        proc = await ctx.pool.acquire(
-            codex_home, cwd, ctx.base_env, ctx.security.child_recursion_env()
-        )
+        extra_env = _build_child_extra_env(ctx, profile=profile, search_policy=search_policy)
+        proc = await ctx.pool.acquire(codex_home, cwd, ctx.base_env, extra_env)
         base_thread_id = args.get("thread_id")
         if not isinstance(base_thread_id, str) or not base_thread_id:
             start_params: dict[str, Any] = {
@@ -1228,37 +1472,69 @@ async def handle_icodex_review(
         proc.active_turns += 1
 
         async def _cancel_review() -> None:
-            if review_turn_id and proc.is_alive:
+            current_turn_id = job.turn_id or review_turn_id
+            if current_turn_id and proc.is_alive:
                 with contextlib.suppress(Exception):
                     await proc.request(
                         "turn/interrupt",
-                        {"threadId": review_thread_id, "turnId": review_turn_id},
+                        {"threadId": review_thread_id, "turnId": current_turn_id},
                         timeout=5.0,
                     )
 
+        async def _steer_review(user_input: list[dict[str, Any]]) -> dict[str, Any]:
+            current_turn_id = job.turn_id or review_turn_id
+            if not current_turn_id or not proc.is_alive:
+                raise PolicyError(
+                    "job_not_steerable",
+                    f"Job '{job.job_id}' does not have an active App Server turn",
+                )
+            resp = await proc.request(
+                "turn/steer",
+                {
+                    "threadId": review_thread_id,
+                    "expectedTurnId": current_turn_id,
+                    "input": user_input,
+                },
+                timeout=15.0,
+            )
+            new_turn_id = resp.get("turnId")
+            if isinstance(new_turn_id, str) and new_turn_id:
+                job.turn_id = new_turn_id
+                collector.turn_id = new_turn_id
+            return resp
+
         job.cancel_hook = _cancel_review
+        job.steer_hook = _steer_review
         job.started_event.set()
 
         try:
             await collector.done.wait()
             await collector.flush_progress()
-            job.partial_text = collector.final_text
+            clean_final = collector.final_text
+            commentary = collector.commentary
+            job.partial_text = clean_final
             terminal = collector.terminal_turn or {}
-            return {
+            res: dict[str, Any] = {
                 "status": str(terminal.get("status") or "completed"),
                 "review_thread_id": review_thread_id,
                 "thread_id": review_thread_id,
-                "turn_id": review_turn_id,
+                "turn_id": job.turn_id or review_turn_id,
                 "target": target,
-                "text": collector.final_text,
+                "text": clean_final,
+                "final_text": clean_final,
                 "model": effective_model,
                 "model_provider": effective_provider,
                 "reasoning_effort": reasoning_effort,
+                "search_mode": search_policy.mode,
                 "cwd": str(cwd),
                 "sandbox": sandbox_mode,
                 "declined_server_requests": collector.declined_requests,
             }
+            if commentary:
+                res["commentary"] = commentary
+            return res
         finally:
+            job.steer_hook = None
             proc.active_turns = max(0, proc.active_turns - 1)
             proc.detach_collector(review_thread_id, collector)
 
@@ -1282,6 +1558,9 @@ async def _run_profile_subcommand(
     timeout_seconds: float,
     async_mode: bool,
     *,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    router_preset: str | None = None,
     progress_sender: ProgressSender | None = None,
     on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> dict[str, Any]:
@@ -1292,9 +1571,13 @@ async def _run_profile_subcommand(
         if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id):
             raise PolicyError("invalid_arguments", f"Invalid task_id '{task_id}'")
 
+    if router_preset:
+        # Fail closed upfront on unknown preset or missing provider env_key
+        resolve_router_preset(ctx.shared_dir, router_preset, ctx.base_env)
+
     cwd = ctx.security.validate_cwd(cwd_arg, ctx.startup_cwd)
     codex_home = await asyncio.to_thread(
-        prepare_project_home, ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin
+        prepare_project_home, ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin, ctx.base_env
     )
     runner_script = ctx.profile_runner
     if not runner_script.is_file():
@@ -1317,11 +1600,17 @@ async def _run_profile_subcommand(
     ]
     if subcommand == "run-task" and task_id is not None:
         cmd.extend(["--task", task_id])
+    if model:
+        cmd.extend(["--model", model])
+    if reasoning_effort:
+        cmd.extend(["--reasoning-effort", reasoning_effort])
+    if router_preset:
+        cmd.extend(["--router-preset", router_preset])
 
     proc_env = dict(ctx.base_env)
     proc_env["CODEX_HOME"] = str(codex_home)
     proc_env.pop("ICODEX_CAVEMAN_MODE", None)
-    proc_env.update(ctx.security.child_recursion_env())
+    proc_env.update(_build_child_extra_env(ctx, profile="project"))
 
     async def _runner(job: Job) -> dict[str, Any]:
         proc = await asyncio.create_subprocess_exec(
@@ -1374,6 +1663,12 @@ async def _run_profile_subcommand(
         }
         if task_id is not None:
             res["task_id"] = task_id
+        if model:
+            res["model"] = model
+        if reasoning_effort:
+            res["reasoning_effort"] = reasoning_effort
+        if router_preset:
+            res["router_preset"] = router_preset
         if parsed_json is not None:
             res["parsed"] = parsed_json
         if rc != 0:
@@ -1385,7 +1680,14 @@ async def _run_profile_subcommand(
 
     return await ctx.jobs.start_and_await(
         kind=subcommand.replace("-", "_"),
-        metadata={"topic": topic, "task_id": task_id, "cwd": str(cwd)},
+        metadata={
+            "topic": topic,
+            "task_id": task_id,
+            "cwd": str(cwd),
+            "model": model,
+            "reasoning_effort": reasoning_effort,
+            "router_preset": router_preset,
+        },
         runner=_runner,
         timeout_seconds=timeout_seconds,
         async_mode=async_mode,
@@ -1409,6 +1711,9 @@ async def handle_icodex_run_task(
         args.get("cwd"),
         _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout),
         bool(args.get("async_mode", False)),
+        model=_parse_optional_str(args.get("model"), "model"),
+        reasoning_effort=_parse_optional_str(args.get("reasoning_effort"), "reasoning_effort"),
+        router_preset=_parse_optional_str(args.get("router_preset"), "router_preset"),
         progress_sender=progress_sender,
         on_register_cancel=on_register_cancel,
     )
@@ -1429,6 +1734,9 @@ async def handle_icodex_orchestrate(
         args.get("cwd"),
         _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout),
         bool(args.get("async_mode", False)),
+        model=_parse_optional_str(args.get("model"), "model"),
+        reasoning_effort=_parse_optional_str(args.get("reasoning_effort"), "reasoning_effort"),
+        router_preset=_parse_optional_str(args.get("router_preset"), "router_preset"),
         progress_sender=progress_sender,
         on_register_cancel=on_register_cancel,
     )
@@ -1468,14 +1776,14 @@ async def handle_icodex_threads(
     args: dict[str, Any],
 ) -> dict[str, Any]:
     action = str(args.get("action") or "list")
-    if action not in ("list", "read", "archive"):
-        raise PolicyError("invalid_arguments", f"Invalid action '{action}'; want list|read|archive")
+    if action not in ("list", "read", "archive", "delete"):
+        raise PolicyError("invalid_arguments", f"Invalid action '{action}'; want list|read|archive|delete")
     cwd = ctx.security.validate_cwd(args.get("cwd"), ctx.startup_cwd)
     profile = ctx.security.resolve_context_profile(args.get("context_profile"))
     limit = _parse_optional_int(args.get("limit"), "limit", min_val=1, max_val=100)
     codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
     proc = await ctx.pool.acquire(
-        codex_home, cwd, ctx.base_env, ctx.security.child_recursion_env()
+        codex_home, cwd, ctx.base_env, _build_child_extra_env(ctx, profile=profile)
     )
 
     if action == "list":
@@ -1509,6 +1817,15 @@ async def handle_icodex_threads(
             timeout=30.0,
         )
         return {"action": "read", "context_profile": profile, "thread": resp.get("thread", resp)}
+
+    if action == "delete":
+        if proc.has_active_collector(thread_id):
+            raise PolicyError(
+                "thread_busy",
+                f"Cannot delete thread '{thread_id}' while an active turn is in progress",
+            )
+        resp = await proc.request("thread/delete", {"threadId": thread_id}, timeout=30.0)
+        return {"action": "delete", "context_profile": profile, "thread_id": thread_id, "deleted": True, "result": resp}
 
     resp = await proc.request("thread/archive", {"threadId": thread_id}, timeout=30.0)
     return {"action": "archive", "context_profile": profile, "thread_id": thread_id, "result": resp}
@@ -1553,6 +1870,47 @@ async def handle_icodex_job_cancel(ctx: RuntimeContext, args: dict[str, Any]) ->
     if res is None:
         raise PolicyError("job_not_found", f"Unknown job_id: {job_id}")
     return res
+
+
+async def handle_icodex_job_steer(ctx: RuntimeContext, args: dict[str, Any]) -> dict[str, Any]:
+    job_id = args.get("job_id")
+    if not isinstance(job_id, str) or not job_id:
+        raise PolicyError("invalid_arguments", "'job_id' is required")
+    prompt = args.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise PolicyError("invalid_arguments", "'prompt' must be a non-empty string")
+    job = ctx.jobs.get(job_id)
+    if job is None:
+        raise PolicyError("job_not_found", f"Unknown job_id: {job_id}")
+    if job.status != "running" or job.done_event.is_set():
+        raise PolicyError(
+            "job_not_running",
+            f"Job '{job_id}' is not running (status={job.status})",
+        )
+    if not job.started_event.is_set():
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(job.started_event.wait()), timeout=2.0)
+    if job.status != "running" or job.done_event.is_set():
+        raise PolicyError(
+            "job_not_running",
+            f"Job '{job_id}' is not running (status={job.status})",
+        )
+    if job.steer_hook is None:
+        raise PolicyError(
+            "job_not_steerable",
+            f"Job '{job_id}' (kind={job.kind}) does not support turn/steer",
+        )
+    job_cwd = Path(str(job.metadata.get("cwd") or ctx.startup_cwd))
+    image_inputs = ctx.security.validate_images(args.get("images"), job_cwd)
+    user_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}, *image_inputs]
+    resp = await job.steer_hook(user_input)
+    return {
+        "status": "steered",
+        "job_id": job.job_id,
+        "thread_id": job.thread_id,
+        "turn_id": resp.get("turnId") or job.turn_id,
+        "job_status": job.status,
+    }
 
 
 def _detect_codex_version(codex_bin: Path) -> str | None:
@@ -1602,6 +1960,8 @@ async def handle_icodex_status(ctx: RuntimeContext, _args: dict[str, Any]) -> di
             "openai_api_key_set": bool(ctx.base_env.get("OPENAI_API_KEY")),
             "pii_proxy_active": bool(ctx.base_env.get("ICODEX_APP_SERVER_OPENAI_BASE_URL")),
         },
+        "iwiki": iwiki_config_summary(ctx.base_env, ctx.startup_cwd),
+        "search": search_config_summary(ctx.base_env),
         "router_presets": list_router_presets(ctx.shared_dir, ctx.base_env),
         "pooled_app_servers": ctx.pool.stats(),
         "jobs": {
@@ -1671,6 +2031,8 @@ async def dispatch_tool(
             return res, res.get("status") == "failed"
         if name == "icodex_job_cancel":
             return await handle_icodex_job_cancel(ctx, arguments), False
+        if name == "icodex_job_steer":
+            return await handle_icodex_job_steer(ctx, arguments), False
         if name == "icodex_status":
             return await handle_icodex_status(ctx, arguments), False
         return {"error": {"code": "unknown_tool", "message": f"Unknown tool: {name}"}}, True

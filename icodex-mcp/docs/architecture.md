@@ -9,7 +9,7 @@ icodex-mcp/
 ├── README.md                    # Инструкция по локальному запуску и настройке
 ├── docs/                        # Документация реализованной функциональности
 │   ├── architecture.md          # Этот документ
-│   ├── tools.md                 # Справочник всех 11 MCP-инструментов
+│   ├── tools.md                 # Справочник всех 12 MCP-инструментов
 │   └── security-and-transports.md # Безопасность, песочница, stdio и HTTP
 ├── mcp.sh                       # Bash-обёртка запуска (FD-3 изоляция, PII/Langfuse, trap)
 ├── server.py                    # CLI-точка входа Python 3.10+ stdlib (asyncio)
@@ -18,8 +18,8 @@ icodex-mcp/
 ├── transport_stdio.py           # Stdio-транспорт с защитой от oversized-строк
 ├── transport_http.py            # Loopback-only Streamable HTTP (SSE, chunked, batch)
 ├── app_server_client.py         # Пул мультиплексированных процессов codex app-server
-├── tools.py                     # Реализация и плоские схемы всех 11 инструментов
-├── homes.py                     # Подготовка изолированных CODEX_HOME и router.toml
+├── tools.py                     # Реализация и плоские схемы всех 12 инструментов
+├── homes.py                     # Подготовка изолированных CODEX_HOME, iwiki, search и router.toml
 ├── jobs.py                      # Реестр джобов, авто-промоушен по таймауту, отмена
 ├── security.py                  # Валидация sandbox, allowed_roots, depth, HTTP Origin/Host
 └── toml_lite.py                 # Минимальный TOML-парсер на Python 3.10 (без tomllib)
@@ -32,7 +32,7 @@ icodex-mcp/
 1. **Основной бэкенд (`backend="app-server"`, по умолчанию):**
    - Пул `AppServerPool` (`icodex-mcp/app_server_client.py`) запускает один долгоживущий процесс `codex app-server --stdio` на каждую уникальную пару `(codex_home, openai_base_url)` и выгружает простаивающие процессы по `--idle-ttl` (600 с).
    - Один процесс мультиплексирует параллельные запросы (проверено детерминированными пробами), сохраняет ~0 мс тёплого старта (~230 мс холодного) и принимает per-thread параметры `model`, `effort`, `modelProvider`, inline `config.model_providers` из `router.toml`, `config.mcp_servers.<id>.enabled = false`.
-   - Обеспечивает нативный `model/list`, `command/exec`, `review/start`, `thread/resume`, `thread/fork`, `turn/interrupt` и автоматическое пересоздание воркера при аварийном завершении процесса.
+   - Обеспечивает нативный `model/list`, `command/exec`, `review/start`, `thread/resume`, `thread/fork`, `thread/delete`, `turn/steer`, `turn/interrupt`, мультимодальный `turn/start.input` (`localImage`/`image`), разделение `commentary` и чистого `final_text` (+ `structured_output` при `output_schema`), и автоматическое пересоздание воркера при аварийном завершении процесса.
    - Предотвращает гонки на одном треде: попытка запустить второй параллельный turn на активном `thread_id` отклоняется fail-closed с `thread_busy`, а устаревшие `_early_events` очищаются перед новым запуском.
    - При отмене (`asyncio.CancelledError`) гарантированно завершает запущенный дочерний процесс и очищает ожидающие `Future` (перехват `BaseException`).
 
@@ -41,7 +41,7 @@ icodex-mcp/
    - Перед пользовательским `prompt` обязательно вставляется разделитель `--` (защита от инъекции CLI-флагов и подкоманд вроде `--dangerously-bypass-approvals-and-sandbox` или `review`), и корректно пробрасываются `writable_roots`, `network_access`, `developer_instructions` и `disable_nested_mcp`.
 
 3. **Wrapper-оркестрация (`icodex_run_task`, `icodex_orchestrate`):**
-   - Запускает `lib/profile/runner.py` (эквивалент `icodex --run-task <topic> <task-id>` и `icodex --orchestrate <topic>`) в изолированном проектном MCP-доме под управлением `JobManager`, с отменой всей группы процессов (`SIGTERM` -> `SIGKILL`).
+   - Запускает `lib/profile/runner.py` (эквивалент `icodex --run-task <topic> <task-id>` и `icodex --orchestrate <topic>`) в изолированном проектном MCP-доме под управлением `JobManager`, с опциональными переопределениями `model`/`reasoning_effort`/`router_preset` и отменой всей группы процессов (`SIGTERM` -> `SIGKILL`).
 
 ## Изоляция `stdout` (FD 3) и фоновых хелперов
 
@@ -72,8 +72,8 @@ exec 3>&1 1>&2
 - **`project` (opt-in через `context_profile="project"` или `--default-context project`):** `$ICODEX_HOMES_DIR/_mcp/project/<name>-<hash>/`.
   - Сериализован файловой блокировкой `fcntl.flock` (без гонок с живыми интерактивными сессиями `icodex`).
   - Синхронизирует `config.toml` из шаблона (сохраняя `[projects.*]` trust), подключает скиллы, плагины и проектный `AGENTS.md` с вырезанными секциями `caveman`.
-  - Подключает `rules -> rules-no-prompt` и по умолчанию отключает вложенные MCP-серверы (`disable_nested_mcp=true`).
-  - **Никогда не создаёт `.iwiki.toml`** в целевом рабочем каталоге `cwd`.
+  - Подключает `rules -> rules-no-prompt`, при наличии `ICODEX_IWIKI_*` регистрирует `[mcp_servers.iwiki-remote]` и/или `[mcp_servers.iwiki-local]` с `IWIKI_PROJECT_DIR=<project_root>`, и по умолчанию отключает вложенные MCP-серверы (`disable_nested_mcp=true`, с возможностью явно включить только `iwiki` через `enable_iwiki=true`).
+  - **Никогда не создаёт `.iwiki.toml`** в целевом рабочем каталоге `cwd` (симлинкует только уже существующий `<project_root>/.iwiki.toml`).
 
 ## Гибридная модель выполнения долгих задач
 
@@ -83,7 +83,7 @@ exec 3>&1 1>&2
 2. Если `async_mode=false` (по умолчанию), сервер ждёт завершения до `timeout_seconds` (по умолчанию `120` с), попутно отправляя клиенту упорядоченные уведомления `notifications/progress` (если клиент передал `_meta.progressToken`).
 3. Если задача успела завершиться — возвращается финальный ответ синхронно.
 4. Если `timeout_seconds` истёк (или сразу задано `async_mode=true`) — задача **не убивается**; возвращается `status: "running"`, `job_id`, `thread_id` и накопленный `partial_text`.
-5. Дальше клиент управляет выполнением через `icodex_job_status`, `icodex_job_wait` (также со стримингом прогресса) или прерывает через `icodex_job_cancel` / MCP `notifications/cancelled` (`turn/interrupt` в `app-server` или завершение группы процессов для CLI-подпроцессов).
+5. Дальше клиент управляет выполнением через `icodex_job_status`, `icodex_job_wait` (также со стримингом прогресса), корректирует активный App Server turn через `icodex_job_steer` (`turn/steer`) без его отмены или прерывает через `icodex_job_cancel` / MCP `notifications/cancelled` (`turn/interrupt` в `app-server` или завершение группы процессов для CLI-подпроцессов).
 
 ## Совместимость с Python 3.10
 

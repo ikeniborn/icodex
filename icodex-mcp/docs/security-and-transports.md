@@ -10,8 +10,8 @@
 - Все MCP-дома (`CODEX_HOME`) размещаются под `$ICODEX_HOMES_DIR/_mcp/` (никогда в `/tmp`), что гарантирует реальную работу Linux `bwrap`-изоляции (проверено живым тестом `tests/test_mcp_live_smoke.sh`: запись в `read-only` блокируется ядром с `Read-only file system`, запись в `workspace-write` работает).
 
 ### 2. Ограничение директорий (`--allowed-root`)
-- При передаче `--allowed-root <path>` (или `ICODEX_MCP_ALLOWED_ROOTS`) сервер проверяет каждый `cwd` и каждый элемент `writable_roots` через `os.path.realpath` (полное разрешение симлинков).
-- Попытка выйти за разрешённые корни (включая symlink-escape или `..`) отклоняется до запуска любого процесса с кодом `allowed_root_violation`.
+- При передаче `--allowed-root <path>` (или `ICODEX_MCP_ALLOWED_ROOTS`) сервер проверяет каждый `cwd`, каждый элемент `writable_roots` и каждый локальный путь в `images` через строгое разрешение симлинков (`Path.resolve(strict=True)` для `cwd` и `images`).
+- Попытка выйти за разрешённые корни (включая symlink-escape или `..`) отклоняется до запуска любого процесса с кодом `cwd_outside_allowed_roots` / `writable_root_outside_allowed_roots` / `image_outside_allowed_roots`; небезопасные URL-схемы (`file://`, `ftp://`) в `images` отклоняются с `invalid_image`.
 
 ### 3. Защита от вложенной рекурсии и подмены окружения
 - Сервер отслеживает переменную `ICODEX_MCP_DEPTH` (увеличивает на `+1` в окружении дочерних воркеров) и отказывает при `current_depth >= max_depth` (по умолчанию `2`).
@@ -29,8 +29,10 @@
 - `item/tool/call` -> `{"contentItems": [], "success": false}`
 - `account/chatgptAuthTokens/refresh` -> ошибка `-32601` (без несанкционированного обновления токенов).
 
-### 5. Защита секретов
-- `icodex_list_models` и `icodex_status` никогда не возвращают значения API-ключей, токенов роутера или заголовков — только булев флаг `ready` и имена отсутствующих переменных `missing_env_keys`.
+### 5. Защита секретов и политика веб-поиска
+- `icodex_list_models` и `icodex_status` никогда не возвращают значения API-ключей, токенов роутера, `iwiki` или `framework-search` — только булевы флаги готовности и имена отсутствующих переменных `missing_env_keys`.
+- Секреты `ICODEX_IWIKI_*` и `ICODEX_SEARCH_API_ENV_KEY` (`FRAMEWORK_WEBSEARCH_TOKEN`) пробрасываются дочерним процессам строго через переменные окружения (`env_vars`), никогда не записываются в `config.toml` и маскируются в диагностике.
+- В режиме `search_mode="framework"` конечная точка `ICODEX_SEARCH_API_URL` строго валидируется (`https://<host>/v1/websearch` без userinfo/query/fragment), а конфликтующие настройки `framework-search` или `web_search` отклоняются fail-closed.
 
 ---
 

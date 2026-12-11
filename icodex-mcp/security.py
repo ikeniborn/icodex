@@ -25,8 +25,10 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _SECRET_PATTERNS = [
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE),
     re.compile(r"\b(sk-[A-Za-z0-9_\-]{12,})\b"),
-    re.compile(r"(OPENAI_API_KEY|ICODEX_[A-Z0-9_]*(?:KEY|TOKEN|PASSWORD|SECRET))=\S+"),
+    re.compile(r"((?:OPENAI_API_KEY|FRAMEWORK_WEBSEARCH_TOKEN|IWIKI_[A-Z0-9_]*(?:KEY|TOKEN|PASSWORD|SECRET)|ICODEX_[A-Z0-9_]*(?:KEY|TOKEN|PASSWORD|SECRET))=)\S+"),
 ]
+
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 
 class PolicyError(Exception):
@@ -127,6 +129,55 @@ class SecurityConfig:
                 )
             validated.append(str(resolved))
         return validated
+
+    def validate_images(self, images: Any, cwd: Path) -> list[dict[str, str]]:
+        """Validate multimodal image inputs (local files or http(s)/data:image URLs).
+
+        Returns Codex App Server v2 UserInput dicts (`localImage` or `image`).
+        Local image paths are strictly resolved with symlink-safe allowed_roots enforcement.
+        """
+        if images is None:
+            return []
+        if not isinstance(images, list):
+            raise PolicyError("invalid_arguments", "'images' must be an array of file paths or URLs")
+        items: list[dict[str, str]] = []
+        for raw in images:
+            if not isinstance(raw, str) or not raw.strip():
+                raise PolicyError("invalid_arguments", "Each item in 'images' must be a non-empty string")
+            if raw.startswith(("https://", "http://")):
+                parsed = urlparse(raw)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    raise PolicyError("invalid_image", f"Invalid image URL: '{raw}'")
+                items.append({"type": "image", "url": raw})
+                continue
+            if raw.startswith("data:"):
+                if not raw.startswith("data:image/") or "," not in raw:
+                    raise PolicyError(
+                        "invalid_image",
+                        "Data URL images must start with 'data:image/' and contain a comma separator",
+                    )
+                items.append({"type": "image", "url": raw})
+                continue
+            if _URL_SCHEME_RE.match(raw):
+                raise PolicyError("invalid_image", f"Unsupported image URL scheme: '{raw}'")
+
+            p = Path(raw)
+            if not p.is_absolute():
+                p = cwd / p
+            try:
+                resolved = p.resolve(strict=True)
+            except OSError as exc:
+                raise PolicyError("invalid_image", f"Image file does not exist: '{raw}'") from exc
+            if not resolved.is_file():
+                raise PolicyError("invalid_image", f"Image path is not a regular file: '{resolved}'")
+            if self.allowed_roots and not any(_is_within(resolved, root) for root in self.allowed_roots):
+                allowed_str = ", ".join(str(r) for r in self.allowed_roots)
+                raise PolicyError(
+                    "image_outside_allowed_roots",
+                    f"Image path '{resolved}' is outside allowed roots: {allowed_str}",
+                )
+            items.append({"type": "localImage", "path": str(resolved)})
+        return items
 
     def check_recursion(self) -> None:
         if self.current_depth >= self.max_depth:

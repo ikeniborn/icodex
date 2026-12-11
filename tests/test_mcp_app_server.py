@@ -45,13 +45,39 @@ if "exec" in args:
     if "SLOW_EXEC" in prompt:
         time.sleep(5)
     print(json.dumps({"type": "thread.started", "thread_id": "exec-thr-1"}), flush=True)
+    if "COMMENTARY_EXEC" in prompt:
+        print(
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"id": "em1", "type": "agent_message", "phase": "commentary", "text": "Checking files..."},
+                }
+            ),
+            flush=True,
+        )
+        print(
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"id": "em2", "type": "agent_message", "phase": "final_answer", "text": '{"ok": true, "mode": "exec"}'},
+                }
+            ),
+            flush=True,
+        )
+        sys.exit(0)
     print(
         json.dumps(
             {
                 "type": "item.completed",
                 "item": {
                     "type": "agent_message",
-                    "text": f"EXEC_OK cwd={os.getcwd()} args={' '.join(args[:-1])} prompt={prompt}",
+                    "text": (
+                        f"EXEC_OK cwd={os.getcwd()} args={' '.join(args[:-1])} "
+                        f"fw_url={os.environ.get('FRAMEWORK_WEBSEARCH_URL', '')} "
+                        f"fw_tok_set={bool(os.environ.get('FRAMEWORK_WEBSEARCH_TOKEN'))} "
+                        f"iwiki_tok_set={bool(os.environ.get('IWIKI_REMOTE_TOKEN'))} "
+                        f"prompt={prompt}"
+                    ),
                 },
             }
         ),
@@ -66,6 +92,8 @@ write_lock = threading.Lock()
 server_req_responses = {}
 server_req_events = {}
 interrupted_turns = set()
+steered_inputs = {}
+steer_events = {}
 threads = {}
 thread_counter = 0
 turn_counter = 0
@@ -89,7 +117,39 @@ def ask_client(method, params):
     return server_req_responses.get(rid)
 
 
-def run_turn_async(thread_id, turn_id, prompt, model, effort, sandbox_policy, thread_meta):
+def run_turn_async(thread_id, turn_id, prompt, full_input, model, effort, sandbox_policy, thread_meta):
+    if "COMMENTARY_AND_JSON" in prompt:
+        send({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "c1", "type": "agentMessage", "phase": "commentary"}}})
+        send({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id, "itemId": "c1", "delta": "Inspecting workspace..."}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "c1", "type": "agentMessage", "phase": "commentary", "text": "Inspecting workspace..."}}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "cmd1", "type": "commandExecution", "command": "ls"}}})
+        final_json = json.dumps({"answer": 42, "status": "ok"})
+        send({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "f1", "type": "agentMessage", "phase": "final_answer"}}})
+        send({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id, "itemId": "f1", "delta": final_json}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "f1", "type": "agentMessage", "phase": "final_answer", "text": final_json}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id, "turnId": turn_id, "turn": {"id": turn_id, "status": "completed"}}})
+        return
+
+    if "LEGACY_UNPHASED" in prompt:
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "u1", "type": "agentMessage", "text": "Let me run a check first."}}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "u2", "type": "commandExecution", "command": "git status"}}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "u3", "type": "agentMessage", "text": "Final unphased answer."}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id, "turnId": turn_id, "turn": {"id": turn_id, "status": "completed"}}})
+        return
+
+    if "STEER_WAIT" in prompt:
+        ev = steer_events.setdefault(turn_id, threading.Event())
+        send({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id, "itemId": "s1", "delta": "waiting-for-steer"}})
+        ev.wait(timeout=5.0)
+        if turn_id in interrupted_turns:
+            send({"method": "turn/completed", "params": {"threadId": thread_id, "turnId": turn_id, "turn": {"id": turn_id, "status": "interrupted"}}})
+            return
+        steered = steered_inputs.get(turn_id, [])
+        text = json.dumps({"steered": True, "steered_inputs": steered}, sort_keys=True)
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": "s2", "type": "agentMessage", "phase": "final_answer", "text": text}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id, "turnId": turn_id, "turn": {"id": turn_id, "status": "completed"}}})
+        return
+
     if "TRIGGER_APPROVALS" in prompt:
         methods = [
             "item/commandExecution/requestApproval",
@@ -147,12 +207,17 @@ def run_turn_async(thread_id, turn_id, prompt, model, effort, sandbox_policy, th
         "codex_home": os.environ.get("CODEX_HOME"),
         "depth": os.environ.get("ICODEX_MCP_DEPTH"),
         "prompt": prompt,
+        "input": full_input,
         "model": model or thread_meta.get("model"),
         "effort": effort,
         "provider": thread_meta.get("modelProvider"),
         "config": thread_meta.get("config"),
         "cwd": thread_meta.get("cwd"),
         "sandbox_policy": sandbox_policy,
+        "fw_url": os.environ.get("FRAMEWORK_WEBSEARCH_URL"),
+        "fw_tok_set": bool(os.environ.get("FRAMEWORK_WEBSEARCH_TOKEN")),
+        "iwiki_remote_tok_set": bool(os.environ.get("IWIKI_REMOTE_TOKEN")),
+        "iwiki_llm_key_set": bool(os.environ.get("IWIKI_LLM_KEY")),
     }
     text = json.dumps(summary, sort_keys=True)
     send({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id, "itemId": "i1", "delta": text}})
@@ -216,18 +281,30 @@ for raw in sys.stdin:
         if tid in threads:
             threads[tid]["archived"] = True
         send({"id": req_id, "result": {"archived": True}})
+    elif method == "thread/delete":
+        tid = params["threadId"]
+        threads.pop(tid, None)
+        send({"id": req_id, "result": {}})
     elif method == "turn/start":
         turn_counter += 1
         turn_id = f"turn-{turn_counter}"
         tid = params["threadId"]
-        prompt = params["input"][0]["text"]
+        full_input = params.get("input") or []
+        prompt = full_input[0]["text"] if full_input else ""
         send({"id": req_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
         t = threading.Thread(
             target=run_turn_async,
-            args=(tid, turn_id, prompt, params.get("model"), params.get("effort"), params.get("sandboxPolicy"), threads.get(tid, {})),
+            args=(tid, turn_id, prompt, full_input, params.get("model"), params.get("effort"), params.get("sandboxPolicy"), threads.get(tid, {})),
             daemon=True,
         )
         t.start()
+    elif method == "turn/steer":
+        expected_tid = params.get("expectedTurnId")
+        steer_in = params.get("input") or []
+        steered_inputs.setdefault(expected_tid, []).append(steer_in)
+        ev = steer_events.setdefault(expected_tid, threading.Event())
+        ev.set()
+        send({"id": req_id, "result": {"turnId": expected_tid}})
     elif method == "turn/interrupt":
         turn_id = params.get("turnId")
         interrupted_turns.add(turn_id)
@@ -775,6 +852,596 @@ class TestMcpAppServerIntegration(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PolicyError) as ctx_err:
             resolve_router_preset(self.shared_dir, "hdr-only", {})
         self.assertEqual(ctx_err.exception.code, "missing_provider_env_key")
+
+    async def test_iwiki_wiring_in_project_profile_and_enable_iwiki(self) -> None:
+        # Configure both remote and local iwiki env vars + an extra non-iwiki MCP server in shared config
+        (self.shared_dir / "config.toml").write_text(
+            'model = "gpt-5.4"\n[mcp_servers.other_mcp]\ncommand = "other-mcp"\n',
+            encoding="utf-8",
+        )
+        fake_iwiki_cmd = self._test_parent / "fake-iwiki-mcp"
+        fake_iwiki_cmd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_iwiki_cmd.chmod(0o755)
+        self.ctx.base_env = dict(self.base_env)
+        self.ctx.base_env.update(
+            {
+                "ICODEX_IWIKI_REMOTE_URL": "https://wiki.example.com/mcp",
+                "ICODEX_IWIKI_REMOTE_TOKEN": "iwiki-remote-secret-999",
+                "ICODEX_IWIKI_COMMAND": str(fake_iwiki_cmd),
+                "ICODEX_IWIKI_BASE_DIR": str(self._test_parent / "wiki-base"),
+                "ICODEX_IWIKI_LLM_BASE_URL": "https://llm.example.com/v1",
+                "ICODEX_IWIKI_LLM_KEY": "iwiki-llm-secret-888",
+                "ICODEX_IWIKI_EMBED_MODEL": "text-embedding-3-small",
+            }
+        )
+
+        # 1. minimal profile never wires iwiki and rejects enable_iwiki=True
+        min_home = prepare_minimal_home(self.homes_dir, self.shared_dir, self.mock_codex)
+        self.assertNotIn("iwiki", (min_home / "config.toml").read_text(encoding="utf-8"))
+        sc_min_err, err_min = await self._call(
+            "icodex_run",
+            {"prompt": "hi", "context_profile": "minimal", "enable_iwiki": True},
+        )
+        self.assertTrue(err_min)
+        self.assertEqual(sc_min_err["error"]["code"], "invalid_arguments")
+
+        # 2. project profile wires [mcp_servers.iwiki-remote] and [mcp_servers.iwiki-local]
+        #    with IWIKI_PROJECT_DIR=<project_root> and NEVER auto-creates .iwiki.toml in workspace!
+        iwiki_proj = self.workspace / "iwiki-proj"
+        iwiki_proj.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=iwiki_proj, check=True)
+        proj_home = prepare_project_home(
+            self.homes_dir, self.shared_dir, iwiki_proj, self.mock_codex, env=self.ctx.base_env
+        )
+        self.assertFalse((iwiki_proj / ".iwiki.toml").exists())
+        self.assertFalse((proj_home / ".iwiki.toml").exists())
+        cfg_text = (proj_home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("[mcp_servers.iwiki-remote]", cfg_text)
+        self.assertIn('url = "https://wiki.example.com/mcp"', cfg_text)
+        self.assertIn('bearer_token_env_var = "IWIKI_REMOTE_TOKEN"', cfg_text)
+        self.assertIn("[mcp_servers.iwiki-local]", cfg_text)
+        self.assertIn(f'IWIKI_PROJECT_DIR = "{iwiki_proj.resolve()}"', cfg_text)
+        self.assertIn('IWIKI_EMBED_MODEL = "text-embedding-3-small"', cfg_text)
+        self.assertNotIn("iwiki-remote-secret-999", cfg_text)
+        self.assertNotIn("iwiki-llm-secret-888", cfg_text)
+        self.assertIn("Remote iwiki project scope", (proj_home / "AGENTS.md").read_text(encoding="utf-8"))
+
+        # 3. Existing .iwiki.toml in workspace is symlinked (never overwritten)
+        iwiki_toml = iwiki_proj / ".iwiki.toml"
+        iwiki_toml.write_text('read = ["icodex"]\nwrite = ["icodex"]\nprimary = "icodex"\n', encoding="utf-8")
+        prepare_project_home(
+            self.homes_dir, self.shared_dir, iwiki_proj, self.mock_codex, env=self.ctx.base_env
+        )
+        self.assertTrue((proj_home / ".iwiki.toml").is_symlink())
+        self.assertEqual(os.readlink(proj_home / ".iwiki.toml"), str(iwiki_toml.resolve()))
+
+        # 4. disable_nested_mcp=True (default) disables iwiki + other_mcp
+        sc_def, err_def = await self._call("icodex_run", {"prompt": "p1", "cwd": str(iwiki_proj), "context_profile": "project"})
+        self.assertFalse(err_def, sc_def)
+        p_def = json.loads(sc_def["text"])
+        self.assertEqual(p_def["config"]["mcp_servers"]["iwiki-remote"]["enabled"], False)
+        self.assertEqual(p_def["config"]["mcp_servers"]["iwiki-local"]["enabled"], False)
+        self.assertEqual(p_def["config"]["mcp_servers"]["other_mcp"]["enabled"], False)
+        self.assertTrue(p_def["iwiki_remote_tok_set"])
+        self.assertTrue(p_def["iwiki_llm_key_set"])
+
+        # 5. disable_nested_mcp=True + enable_iwiki=True keeps iwiki enabled while disabling other_mcp
+        sc_en, err_en = await self._call(
+            "icodex_run",
+            {"prompt": "p2", "cwd": str(iwiki_proj), "context_profile": "project", "disable_nested_mcp": True, "enable_iwiki": True},
+        )
+        self.assertFalse(err_en, sc_en)
+        p_en = json.loads(sc_en["text"])
+        self.assertNotIn("iwiki-remote", p_en["config"]["mcp_servers"])
+        self.assertNotIn("iwiki-local", p_en["config"]["mcp_servers"])
+        self.assertEqual(p_en["config"]["mcp_servers"]["other_mcp"]["enabled"], False)
+
+        # 6. disable_nested_mcp=False + enable_iwiki=False disables only iwiki*
+        sc_dis, err_dis = await self._call(
+            "icodex_run",
+            {"prompt": "p3", "cwd": str(iwiki_proj), "context_profile": "project", "disable_nested_mcp": False, "enable_iwiki": False},
+        )
+        self.assertFalse(err_dis, sc_dis)
+        p_dis = json.loads(sc_dis["text"])
+        self.assertEqual(p_dis["config"]["mcp_servers"]["iwiki-remote"]["enabled"], False)
+        self.assertEqual(p_dis["config"]["mcp_servers"]["iwiki-local"]["enabled"], False)
+        self.assertNotIn("other_mcp", p_dis["config"]["mcp_servers"])
+
+        # 7. Postgres .iwiki.toml requires ICODEX_IWIKI_DB_PASSWORD for local server
+        iwiki_toml.write_text('read = ["icodex"]\n[storage]\ntype = "postgres"\n', encoding="utf-8")
+        prepare_project_home(
+            self.homes_dir, self.shared_dir, iwiki_proj, self.mock_codex, env=self.ctx.base_env
+        )
+        pg_no_pw = (proj_home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("[mcp_servers.iwiki-remote]", pg_no_pw)
+        self.assertNotIn("[mcp_servers.iwiki-local]", pg_no_pw)
+
+        self.ctx.base_env["ICODEX_IWIKI_DB_PASSWORD"] = "pg-secret-777"
+        prepare_project_home(
+            self.homes_dir, self.shared_dir, iwiki_proj, self.mock_codex, env=self.ctx.base_env
+        )
+        pg_with_pw = (proj_home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("[mcp_servers.iwiki-local]", pg_with_pw)
+        self.assertNotIn("pg-secret-777", pg_with_pw)
+
+    async def test_search_policy_modes_router_precedence_and_framework_search(self) -> None:
+        fake_search_bin = self._test_parent / "framework-search-mcp"
+        fake_search_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_search_bin.chmod(0o755)
+
+        (self.shared_dir / "router.toml").write_text(
+            '[presets.fw-search]\nmodel = "glm-5"\nmodel_provider = "gpu_edge"\nsearch_mode = "framework"\n'
+            '[presets.fw-search.providers.gpu_edge]\nbase_url = "https://gpu.example/v1"\n'
+            'env_key = "ICODEX_TEST_GPU_TOKEN"\nwire_api = "responses"\n'
+            '\n[presets.fw-inherit]\nmodel = "glm-5"\nmodel_provider = "gpu_edge"\nsearch_mode = "inherit"\n'
+            '[presets.fw-inherit.providers.gpu_edge]\nbase_url = "https://gpu.example/v1"\n'
+            'env_key = "ICODEX_TEST_GPU_TOKEN"\nwire_api = "responses"\n',
+            encoding="utf-8",
+        )
+        self.ctx.base_env = dict(self.base_env)
+        self.ctx.base_env.update(
+            {
+                "ICODEX_SEARCH_MODE": "disabled",
+                "ICODEX_ROUTER_SEARCH_MODE": "disabled",
+                "ICODEX_SEARCH_MCP_COMMAND": str(fake_search_bin),
+                "ICODEX_SEARCH_API_URL": "https://search.example.com/v1/websearch",
+                "ICODEX_SEARCH_API_ENV_KEY": "ICODEX_TEST_SEARCH_TOKEN",
+                "ICODEX_TEST_SEARCH_TOKEN": "fw-search-secret-token-xyz",
+            }
+        )
+
+        # 1. Unrouted run inherits ICODEX_SEARCH_MODE=disabled -> web_search="disabled"
+        sc_dis, err_dis = await self._call("icodex_run", {"prompt": "search disabled"})
+        self.assertFalse(err_dis, sc_dis)
+        p_dis = json.loads(sc_dis["text"])
+        self.assertEqual(sc_dis["search_mode"], "disabled")
+        self.assertEqual(p_dis["config"]["web_search"], "disabled")
+        self.assertFalse(p_dis["fw_tok_set"])
+
+        # 2. Routed run with preset search_mode="framework" wires framework-search MCP + env
+        sc_fw, err_fw = await self._call(
+            "icodex_run",
+            {"prompt": "search fw", "router_preset": "fw-search", "context_profile": "project", "disable_nested_mcp": True},
+        )
+        self.assertFalse(err_fw, sc_fw)
+        p_fw = json.loads(sc_fw["text"])
+        self.assertEqual(sc_fw["search_mode"], "framework")
+        self.assertEqual(p_fw["config"]["web_search"], "disabled")
+        self.assertEqual(p_fw["config"]["mcp_servers"]["framework-search"]["command"], str(fake_search_bin))
+        self.assertEqual(
+            p_fw["config"]["mcp_servers"]["framework-search"]["env_vars"],
+            ["FRAMEWORK_WEBSEARCH_URL", "FRAMEWORK_WEBSEARCH_TOKEN"],
+        )
+        self.assertEqual(p_fw["fw_url"], "https://search.example.com/v1/websearch")
+        self.assertTrue(p_fw["fw_tok_set"])
+
+        # 3. Preset explicit search_mode="inherit" overrides ICODEX_ROUTER_SEARCH_MODE="disabled"
+        sc_inh, err_inh = await self._call("icodex_run", {"prompt": "search inh", "router_preset": "fw-inherit"})
+        self.assertFalse(err_inh, sc_inh)
+        p_inh = json.loads(sc_inh["text"])
+        self.assertEqual(sc_inh["search_mode"], "inherit")
+        self.assertNotIn("web_search", p_inh["config"])
+
+        # 4. Per-call web_search="cached" and search_mode="framework" on exec fallback
+        sc_cached, err_cached = await self._call("icodex_run", {"prompt": "cached", "web_search": "cached"})
+        self.assertFalse(err_cached, sc_cached)
+        self.assertEqual(json.loads(sc_cached["text"])["config"]["web_search"], "cached")
+
+        sc_exec_fw, err_exec_fw = await self._call(
+            "icodex_run", {"prompt": "exec fw", "backend": "exec", "search_mode": "framework"}
+        )
+        self.assertFalse(err_exec_fw, sc_exec_fw)
+        self.assertIn('web_search="disabled"', sc_exec_fw["text"])
+        self.assertIn(f'mcp_servers.framework-search.command="{fake_search_bin}"', sc_exec_fw["text"])
+        self.assertIn("fw_url=https://search.example.com/v1/websearch", sc_exec_fw["text"])
+        self.assertIn("fw_tok_set=True", sc_exec_fw["text"])
+
+        # 5. Conflicting search_mode + web_search fails closed
+        sc_conf, err_conf = await self._call(
+            "icodex_run", {"prompt": "bad", "search_mode": "framework", "web_search": "live"}
+        )
+        self.assertTrue(err_conf)
+        self.assertEqual(sc_conf["error"]["code"], "search_mode_conflict")
+
+        # 6. Invalid framework URL fails closed
+        self.ctx.base_env["ICODEX_SEARCH_API_URL"] = "http://insecure.example/v1/websearch"
+        sc_url, err_url = await self._call("icodex_run", {"prompt": "bad url", "search_mode": "framework"})
+        self.assertTrue(err_url)
+        self.assertEqual(sc_url["error"]["code"], "invalid_framework_search_config")
+
+        # 7. icodex_list_models exposes search_mode and icodex_status exposes non-secret summary
+        sc_lm, err_lm = await self._call("icodex_list_models", {})
+        self.assertFalse(err_lm)
+        by_name = {p["name"]: p for p in sc_lm["router_presets"]}
+        self.assertEqual(by_name["fw-search"]["search_mode"], "framework")
+        sc_st, err_st = await self._call("icodex_status", {})
+        self.assertFalse(err_st)
+        self.assertEqual(sc_st["search"]["search_mode"], "disabled")
+        self.assertNotIn("fw-search-secret-token-xyz", json.dumps(sc_st))
+
+    async def test_clean_final_text_commentary_separation_and_structured_output(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "integer"}, "status": {"type": "string"}},
+            "required": ["answer", "status"],
+            "additionalProperties": False,
+        }
+        # 1. App Server phased commentary + final_answer JSON with output_schema
+        sc, err = await self._call(
+            "icodex_run", {"prompt": "COMMENTARY_AND_JSON", "output_schema": schema}
+        )
+        self.assertFalse(err, sc)
+        self.assertEqual(sc["final_text"], '{"answer": 42, "status": "ok"}')
+        self.assertEqual(sc["text"], '{"answer": 42, "status": "ok"}')
+        self.assertEqual(sc["commentary"], ["Inspecting workspace..."])
+        self.assertEqual(sc["structured_output"], {"answer": 42, "status": "ok"})
+
+        # 2. Legacy unphased narration before tool call separated from post-tool final answer
+        sc_leg, err_leg = await self._call("icodex_run", {"prompt": "LEGACY_UNPHASED"})
+        self.assertFalse(err_leg, sc_leg)
+        self.assertEqual(sc_leg["final_text"], "Final unphased answer.")
+        self.assertEqual(sc_leg["text"], "Final unphased answer.")
+        self.assertEqual(sc_leg["commentary"], ["Let me run a check first."])
+
+        # 3. output_schema with non-JSON final answer does not crash, omits structured_output
+        sc_nonjson, err_nonjson = await self._call(
+            "icodex_run", {"prompt": "LEGACY_UNPHASED", "output_schema": schema}
+        )
+        self.assertFalse(err_nonjson, sc_nonjson)
+        self.assertNotIn("structured_output", sc_nonjson)
+
+        # 4. backend="exec" separates commentary and parses structured_output
+        sc_ex, err_ex = await self._call(
+            "icodex_run",
+            {"prompt": "COMMENTARY_EXEC", "backend": "exec", "output_schema": schema},
+        )
+        self.assertFalse(err_ex, sc_ex)
+        self.assertEqual(sc_ex["final_text"], '{"ok": true, "mode": "exec"}')
+        self.assertEqual(sc_ex["text"], '{"ok": true, "mode": "exec"}')
+        self.assertEqual(sc_ex["commentary"], ["Checking files..."])
+        self.assertEqual(sc_ex["structured_output"], {"ok": True, "mode": "exec"})
+
+    async def test_multimodal_images_validation_app_server_and_exec_fallback(self) -> None:
+        img_file = self.workspace / "diagram.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        outside_img = self.outside_dir / "secret.png"
+        outside_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        escape_img_link = self.workspace / "escape.png"
+        os.symlink(outside_img, escape_img_link)
+
+        # 1. App Server accepts local relative path, https URL, and data:image URL
+        sc, err = await self._call(
+            "icodex_run",
+            {
+                "prompt": "inspect images",
+                "images": [
+                    "diagram.png",
+                    "https://example.com/pic.png",
+                    "data:image/png;base64,iVBORw0KGgo=",
+                ],
+            },
+        )
+        self.assertFalse(err, sc)
+        parsed = json.loads(sc["text"])
+        self.assertEqual(
+            parsed["input"],
+            [
+                {"type": "text", "text": "inspect images"},
+                {"type": "localImage", "path": str(img_file.resolve())},
+                {"type": "image", "url": "https://example.com/pic.png"},
+                {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="},
+            ],
+        )
+
+        # 2. backend="exec" forwards --image for local files and rejects remote URLs
+        sc_ex, err_ex = await self._call(
+            "icodex_run",
+            {"prompt": "exec img", "backend": "exec", "images": [str(img_file)]},
+        )
+        self.assertFalse(err_ex, sc_ex)
+        self.assertIn(f"--image {img_file.resolve()}", sc_ex["text"])
+
+        sc_ex_url, err_ex_url = await self._call(
+            "icodex_run",
+            {"prompt": "exec url", "backend": "exec", "images": ["https://example.com/a.png"]},
+        )
+        self.assertTrue(err_ex_url)
+        self.assertEqual(sc_ex_url["error"]["code"], "invalid_arguments")
+
+        # 3. Fail-closed security guards: outside allowed_roots, symlink escape, nonexistent, file://
+        for bad_img, expected_code in (
+            (str(outside_img), "image_outside_allowed_roots"),
+            (str(escape_img_link), "image_outside_allowed_roots"),
+            ("missing.png", "invalid_image"),
+            (str(self.workspace), "invalid_image"),
+            ("file:///etc/passwd", "invalid_image"),
+        ):
+            sc_b, err_b = await self._call("icodex_run", {"prompt": "hi", "images": [bad_img]})
+            self.assertTrue(err_b, f"expected failure for {bad_img}")
+            self.assertEqual(sc_b["error"]["code"], expected_code)
+
+    async def test_job_steer_and_thread_delete(self) -> None:
+        img_file = self.workspace / "steer.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        # 1. Start active async turn, steer it with text + image, wait for completion without cancellation
+        sc_start, err_start = await self._call(
+            "icodex_run", {"prompt": "STEER_WAIT", "async_mode": True}
+        )
+        self.assertFalse(err_start, sc_start)
+        self.assertEqual(sc_start["status"], "running")
+        job_id = sc_start["job_id"]
+        tid = sc_start["thread_id"]
+
+        # Deleting a thread with an active turn must fail closed with thread_busy
+        sc_del_busy, err_del_busy = await self._call(
+            "icodex_threads", {"action": "delete", "thread_id": tid}
+        )
+        self.assertTrue(err_del_busy)
+        self.assertEqual(sc_del_busy["error"]["code"], "thread_busy")
+
+        sc_steer, err_steer = await self._call(
+            "icodex_job_steer",
+            {"job_id": job_id, "prompt": "Focus only on parser.py", "images": ["steer.png"]},
+        )
+        self.assertFalse(err_steer, sc_steer)
+        self.assertEqual(sc_steer["status"], "steered")
+        self.assertEqual(sc_steer["job_id"], job_id)
+        self.assertEqual(sc_steer["thread_id"], tid)
+
+        sc_done, err_done = await self._call(
+            "icodex_job_wait", {"job_id": job_id, "timeout_seconds": 5.0}
+        )
+        self.assertFalse(err_done, sc_done)
+        self.assertEqual(sc_done["status"], "completed")
+        steered_payload = json.loads(sc_done["final_text"])
+        self.assertTrue(steered_payload["steered"])
+        self.assertEqual(
+            steered_payload["steered_inputs"][0],
+            [
+                {"type": "text", "text": "Focus only on parser.py"},
+                {"type": "localImage", "path": str(img_file.resolve())},
+            ],
+        )
+
+        # 2. Steer edge cases: completed job, unknown job, non-steerable exec job
+        sc_fin, err_fin = await self._call(
+            "icodex_job_steer", {"job_id": job_id, "prompt": "too late"}
+        )
+        self.assertTrue(err_fin)
+        self.assertEqual(sc_fin["error"]["code"], "job_not_running")
+
+        sc_unk, err_unk = await self._call(
+            "icodex_job_steer", {"job_id": "job_does_not_exist", "prompt": "hi"}
+        )
+        self.assertTrue(err_unk)
+        self.assertEqual(sc_unk["error"]["code"], "job_not_found")
+
+        sc_slow_ex, err_slow_ex = await self._call(
+            "icodex_run", {"prompt": "SLOW_EXEC", "backend": "exec", "async_mode": True}
+        )
+        self.assertFalse(err_slow_ex, sc_slow_ex)
+        sc_ns, err_ns = await self._call(
+            "icodex_job_steer", {"job_id": sc_slow_ex["job_id"], "prompt": "steer exec"}
+        )
+        self.assertTrue(err_ns)
+        self.assertEqual(sc_ns["error"]["code"], "job_not_steerable")
+        await self._call("icodex_job_cancel", {"job_id": sc_slow_ex["job_id"]})
+
+        # 3. Once turn is done, action="delete" deletes the thread cleanly
+        sc_del, err_del = await self._call(
+            "icodex_threads", {"action": "delete", "thread_id": tid}
+        )
+        self.assertFalse(err_del, sc_del)
+        self.assertEqual(sc_del["action"], "delete")
+        self.assertTrue(sc_del["deleted"])
+        sc_list, err_list = await self._call("icodex_threads", {"action": "list"})
+        self.assertFalse(err_list)
+        self.assertNotIn(tid, [t["id"] for t in sc_list["threads"]])
+
+    async def test_profile_orchestration_model_effort_router_overrides(self) -> None:
+        # 1. Forwarding through icodex_run_task and icodex_orchestrate
+        sc_rt, err_rt = await self._call(
+            "icodex_run_task",
+            {
+                "topic": "demo-topic",
+                "task_id": "t1",
+                "cwd": str(self.workspace),
+                "model": "gpt-5.4-mini",
+                "reasoning_effort": "high",
+                "router_preset": "my-gpu",
+            },
+        )
+        self.assertFalse(err_rt, sc_rt)
+        argv_rt = sc_rt["parsed"]["argv"]
+        self.assertIn("--model", argv_rt)
+        self.assertIn("gpt-5.4-mini", argv_rt)
+        self.assertIn("--reasoning-effort", argv_rt)
+        self.assertIn("high", argv_rt)
+        self.assertIn("--router-preset", argv_rt)
+        self.assertIn("my-gpu", argv_rt)
+
+        sc_orch, err_orch = await self._call(
+            "icodex_orchestrate",
+            {
+                "topic": "demo-topic",
+                "cwd": str(self.workspace),
+                "reasoning_effort": "xhigh",
+                "router_preset": "my-gpu",
+            },
+        )
+        self.assertFalse(err_orch, sc_orch)
+        argv_orch = sc_orch["parsed"]["argv"]
+        self.assertNotIn("--model", argv_orch)
+        self.assertIn("--reasoning-effort", argv_orch)
+        self.assertIn("xhigh", argv_orch)
+        self.assertIn("--router-preset", argv_orch)
+        self.assertIn("my-gpu", argv_orch)
+
+        # 2. Unknown router_preset fails closed before spawning runner
+        sc_bad_p, err_bad_p = await self._call(
+            "icodex_run_task",
+            {"topic": "demo-topic", "task_id": "t1", "cwd": str(self.workspace), "router_preset": "nope"},
+        )
+        self.assertTrue(err_bad_p)
+        self.assertEqual(sc_bad_p["error"]["code"], "unknown_router_preset")
+
+        # 3. End-to-end test against REAL lib/profile/runner.py verifying overrides apply to thread/start & turn/start
+        #    while omitted overrides preserve manifest defaults!
+        shared_repo = self._test_parent / "real-shared-repo"
+        shared_isolated = shared_repo / ".codex-isolated"
+        target_repo = self._test_parent / "real-target"
+        (shared_isolated / "profiles").mkdir(parents=True)
+        (target_repo / "docs" / "profiles").mkdir(parents=True)
+        for repo in (shared_repo, target_repo):
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+
+        registry_text = (
+            "schema_version: 1\nregistry_version: 1\ndimensions:\n"
+            "  capability:\n    comparator: gte\n    tiers:\n      - baseline\n      - strong\n"
+            "  context:\n    comparator: gte\n    tiers:\n      - small\n      - medium\n"
+            "  latency:\n    comparator: lte\n    tiers:\n      - low\n      - high\n"
+            "  cost:\n    comparator: lte\n    tiers:\n      - low\n      - high\n"
+            "  throughput:\n    comparator: gte\n    tiers:\n      - low\n      - high\n"
+            "profiles:\n  fast:\n    model: gpt-5.4\n    effort: low\n    capacities:\n"
+            "      capability: strong\n      context: medium\n      latency: low\n      cost: low\n      throughput: high\n"
+        )
+        registry_path = shared_isolated / "profiles" / "registry.yaml"
+        registry_path.write_text(registry_text, encoding="utf-8")
+        import hashlib as _hashlib
+
+        registry_sha = _hashlib.sha256(registry_path.read_bytes()).hexdigest()
+        (shared_isolated / "router.toml").write_text(
+            '[presets.my-gpu]\nmodel = "glm-5"\nmodel_provider = "gpu_edge"\n'
+            '[presets.my-gpu.providers.gpu_edge]\nbase_url = "https://gpu.example/v1"\n'
+            'env_key = "ICODEX_TEST_GPU_TOKEN"\nwire_api = "responses"\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=shared_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "registry"], cwd=shared_repo, check=True)
+
+        (target_repo / "docs" / "context.md").write_text("# context\n", encoding="utf-8")
+        (target_repo / "docs" / "profiles" / "demo-topic.yaml").write_text(
+            f"schema_version: 1\ntopic: demo-topic\nstatus: approved\n"
+            f"registry:\n  authority: icodex-shared\n  path: profiles/registry.yaml\n  sha256: {registry_sha}\n"
+            f"context_inputs:\n  - docs/context.md\n"
+            f"tasks:\n  - id: build\n    requirements:\n"
+            f"      capability: strong\n      context: medium\n      latency: high\n      cost: high\n      throughput: low\n"
+            f"    live_remaining_context: false\n    preferred_profiles:\n      - fast\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=target_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "manifest"], cwd=target_repo, check=True)
+
+        capture_file = self._test_parent / "runner-capture.jsonl"
+        fake_runner_codex = self._test_parent / "fake-runner-codex"
+        fake_runner_codex.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+capture = {str(capture_file)!r}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    rid, method, params = msg["id"], msg["method"], msg.get("params", {{}})
+    with open(capture, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"method": method, "params": params}}) + "\\n")
+    if method == "initialize":
+        resp = {{"serverInfo": {{"name": "fake", "version": "1"}}}}
+    elif method == "model/list":
+        resp = {{"data": [{{"id": "gpt-5.4", "supportedReasoningEfforts": [{{"reasoningEffort": "low"}}, {{"reasoningEffort": "high"}}]}}], "nextCursor": None}}
+    elif method == "thread/start":
+        resp = {{"thread": {{"id": "t1", "sessionId": "s1"}}}}
+    elif method == "turn/start":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"turn": {{"id": "turn1"}}}}}}) + "\\n")
+        sys.stdout.flush()
+        payload = json.dumps({{"transition": "complete", "summary": "done", "evidence": ["ok"]}})
+        sys.stdout.write(json.dumps({{"method": "turn/completed", "params": {{"turn": {{"id": "turn1", "status": "completed", "items": [{{"type": "agentMessage", "text": payload}}]}}}}}}) + "\\n")
+        sys.stdout.flush()
+        continue
+    else:
+        resp = {{}}
+    sys.stdout.write(json.dumps({{"id": rid, "result": resp}}) + "\\n")
+    sys.stdout.flush()
+""",
+            encoding="utf-8",
+        )
+        fake_runner_codex.chmod(0o755)
+
+        real_home = prepare_project_home(self.homes_dir, shared_isolated, target_repo, fake_runner_codex)
+        env_run = dict(self.base_env)
+        env_run["CODEX_HOME"] = str(real_home)
+
+        # Run with --router-preset my-gpu --reasoning-effort high (overrides model -> glm-5, provider -> gpu_edge, effort -> high)
+        p_ov = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "lib" / "profile" / "runner.py"),
+                "run-task",
+                "--target-root",
+                str(target_repo),
+                "--codex-home",
+                str(real_home),
+                "--shared-root",
+                str(shared_isolated),
+                "--binary",
+                str(fake_runner_codex),
+                "--topic",
+                "demo-topic",
+                "--task",
+                "build",
+                "--router-preset",
+                "my-gpu",
+                "--reasoning-effort",
+                "high",
+            ],
+            capture_output=True,
+            text=True,
+            env=env_run,
+            check=False,
+        )
+        self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
+        events = [json.loads(ln) for ln in capture_file.read_text(encoding="utf-8").splitlines()]
+        th_ev = next(e for e in events if e["method"] == "thread/start")
+        tu_ev = next(e for e in events if e["method"] == "turn/start")
+        self.assertEqual(th_ev["params"]["model"], "glm-5")
+        self.assertEqual(th_ev["params"]["modelProvider"], "gpu_edge")
+        self.assertEqual(th_ev["params"]["config"]["model_providers"]["gpu_edge"]["base_url"], "https://gpu.example/v1")
+        self.assertEqual(tu_ev["params"]["model"], "glm-5")
+        self.assertEqual(tu_ev["params"]["effort"], "high")
+
+        # Run again WITHOUT overrides -> preserves manifest default model=gpt-5.4, effort=low
+        capture_file.unlink()
+        p_def = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "lib" / "profile" / "runner.py"),
+                "run-task",
+                "--target-root",
+                str(target_repo),
+                "--codex-home",
+                str(real_home),
+                "--shared-root",
+                str(shared_isolated),
+                "--binary",
+                str(fake_runner_codex),
+                "--topic",
+                "demo-topic",
+                "--task",
+                "build",
+            ],
+            capture_output=True,
+            text=True,
+            env=env_run,
+            check=False,
+        )
+        self.assertEqual(p_def.returncode, 0, p_def.stderr)
+        events_def = [json.loads(ln) for ln in capture_file.read_text(encoding="utf-8").splitlines()]
+        tu_def = next(e for e in events_def if e["method"] == "turn/start")
+        self.assertEqual(tu_def["params"]["model"], "gpt-5.4")
+        self.assertEqual(tu_def["params"]["effort"], "low")
 
 
 if __name__ == "__main__":

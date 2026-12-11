@@ -5,7 +5,7 @@
 ## Документация в `docs/`
 
 - [docs/architecture.md](docs/architecture.md) — архитектура, пул `codex app-server`, изоляция FD 3 и `CODEX_HOME` (`minimal` / `project`), гибридная модель долгих задач.
-- [docs/tools.md](docs/tools.md) — полный справочник всех 11 MCP-инструментов, параметров и примеров вызовов.
+- [docs/tools.md](docs/tools.md) — полный справочник всех 12 MCP-инструментов, параметров и примеров вызовов.
 - [docs/security-and-transports.md](docs/security-and-transports.md) — модель безопасности, Linux `bwrap`-песочница, fail-closed отклонение `ServerRequest`, протоколы `stdio` и loopback Streamable HTTP.
 
 ---
@@ -53,7 +53,7 @@ for line in out.splitlines():
 PY
 ```
 
-Ожидаемый результат: `EXIT: 0`, 3 валидные JSON-строки на `stdout`, список из **11 инструментов** и диагностика `icodex_status` (`codex_bin_executable: true`, `auth_json_present: true`).
+Ожидаемый результат: `EXIT: 0`, 3 валидные JSON-строки на `stdout`, список из **12 инструментов** и диагностика `icodex_status` (`codex_bin_executable: true`, `auth_json_present: true`, сводки `iwiki` и `search`).
 
 ---
 
@@ -145,7 +145,7 @@ claude mcp add --transport stdio icodex -- \
 }
 ```
 
-Все 11 инструментов используют плоские корневые JSON-схемы (без корневых `anyOf`/`oneOf`/`allOf`), поэтому Claude Code принимает их без отбрасывания.
+Все 12 инструментов используют плоские корневые JSON-схемы (без корневых `anyOf`/`oneOf`/`allOf`), поэтому Claude Code принимает их без отбрасывания.
 
 ### Cursor / Windsurf / VS Code / Cline / Gemini CLI
 
@@ -202,11 +202,11 @@ args = ["--mcp-server", "--max-sandbox", "workspace-write", "--allowed-root", "/
 
 ---
 
-## Роутер моделей (`.codex-isolated/router.toml`)
+## Роутер моделей, политика веб-поиска и `iwiki`
 
-Если в `.codex-isolated/router.toml` настроены пресеты (см. `.codex-isolated/router.toml.example`), сервер подхватывает их автоматически:
-- `icodex_list_models` возвращает список пресетов с полями `model`, `model_provider`, `env_keys`, `ready` и `missing_env_keys` (значения токенов и секретов **никогда не возвращаются**).
-- Чтобы использовать пресет, убедитесь, что нужные переменные окружения (например, `ICODEX_FRAMEWORK_EDGE_TOKEN`) заданы в `.codex_config` или окружении запуска, и передайте `router_preset: "<имя>"` в `icodex_run` или `icodex_review`.
+- **Роутер моделей (`.codex-isolated/router.toml`):** `icodex_list_models` возвращает список пресетов с полями `model`, `model_provider`, `search_mode`, `env_keys`, `ready` и `missing_env_keys` (секреты **никогда не возвращаются**). Передайте `router_preset: "<имя>"` в `icodex_run`, `icodex_review`, `icodex_run_task` или `icodex_orchestrate`.
+- **Политика веб-поиска:** поддерживаются `ICODEX_SEARCH_MODE`, `ICODEX_ROUTER_SEARCH_MODE`, поле `search_mode` в пресете `router.toml` и параметры `search_mode` (`inherit` | `native` | `framework` | `disabled`) / `web_search` (`live` | `cached` | `disabled`) в `icodex_run` и `icodex_review`. При `framework` сервер подключает inline `[mcp_servers.framework-search]` (с `FRAMEWORK_WEBSEARCH_URL`/`FRAMEWORK_WEBSEARCH_TOKEN` только через env) и отключает нативный `web_search`.
+- **`iwiki` в профиле `project`:** при заданных `ICODEX_IWIKI_*` в `.codex_config` или окружении `prepare_project_home` подключает `[mcp_servers.iwiki-remote]` и (при наличии локальных настроек) `[mcp_servers.iwiki-local]` / `[mcp_servers.iwiki]` с `IWIKI_PROJECT_DIR=<project_root>`, **никогда не создавая `.iwiki.toml`** в целевом `cwd`. Профиль `minimal` всегда свободен от `iwiki`; в профиле `project` используйте `enable_iwiki: true` (или `disable_nested_mcp: false`).
 
 ---
 
