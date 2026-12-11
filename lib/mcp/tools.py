@@ -39,6 +39,7 @@ from . import toml_lite
 _TOPIC_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_RESERVED_EXEC_ENV_KEYS = frozenset({"ICODEX_MCP_DEPTH", "ICODEX_MCP_MAX_DEPTH", "CODEX_HOME"})
 
 
 def _parse_positive_timeout(raw: Any, default: float) -> float:
@@ -50,6 +51,24 @@ def _parse_positive_timeout(raw: Any, default: float) -> float:
     if not math.isfinite(val) or val <= 0:
         raise PolicyError("invalid_arguments", "'timeout_seconds' must be a positive finite number")
     return val
+
+
+def _parse_optional_int(
+    raw: Any,
+    name: str,
+    *,
+    min_val: int = 1,
+    max_val: int | None = None,
+) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise PolicyError("invalid_arguments", f"'{name}' must be an integer")
+    if raw < min_val:
+        raise PolicyError("invalid_arguments", f"'{name}' must be >= {min_val}")
+    if max_val is not None and raw > max_val:
+        raise PolicyError("invalid_arguments", f"'{name}' must be <= {max_val}")
+    return raw
 
 
 @dataclass
@@ -605,6 +624,13 @@ async def _run_via_app_server(
         raise AppServerError("App Server did not return a thread.id")
     job.thread_id = active_thread_id
 
+    if proc.has_active_collector(active_thread_id):
+        raise PolicyError(
+            "thread_busy",
+            f"Thread '{active_thread_id}' already has an active turn in progress",
+        )
+    proc.clear_early_events(active_thread_id)
+
     async def _on_progress(event: str, payload: dict[str, Any]) -> None:
         job.partial_text = collector.partial_text
         await job.emit_progress(f"{event}: {json.dumps(payload, ensure_ascii=False)[:200]}")
@@ -656,6 +682,7 @@ async def _run_via_app_server(
         job.started_event.set()
 
         await collector.done.wait()
+        await collector.flush_progress()
         job.partial_text = collector.final_text
         terminal = collector.terminal_turn or {}
         turn_status = str(terminal.get("status") or "completed")
@@ -695,10 +722,14 @@ async def _run_via_exec_fallback(
     codex_home: Path,
     profile: str,
     sandbox_mode: str,
+    network_access: bool,
+    writable_roots: list[str],
     model: str | None,
     reasoning_effort: str | None,
     preset_cli_overrides: list[str],
     ephemeral: bool,
+    disable_nested_mcp: bool,
+    developer_instructions: str | None,
     output_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
     cmd = [
@@ -716,12 +747,23 @@ async def _run_via_exec_fallback(
     ]
     if ephemeral:
         cmd.append("--ephemeral")
+    if sandbox_mode == "workspace-write":
+        for extra_root in writable_roots:
+            cmd.extend(["--add-dir", extra_root])
+        if network_access:
+            cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
+    if profile == "project" and disable_nested_mcp:
+        for mcp_name in _collect_nested_mcp_disable_overrides(codex_home):
+            key = mcp_name if re.match(r"^[A-Za-z0-9_-]+$", mcp_name) else toml_lite.format_toml_value(mcp_name)
+            cmd.extend(["-c", f"mcp_servers.{key}.enabled=false"])
     # Apply router preset overrides first so explicit model/effort flags always win
     cmd.extend(preset_cli_overrides)
     if model:
         cmd.extend(["-m", model])
     if reasoning_effort:
         cmd.extend(["-c", f"model_reasoning_effort={toml_lite.format_toml_value(reasoning_effort)}"])
+    if developer_instructions:
+        cmd.extend(["-c", f"developer_instructions={toml_lite.format_toml_value(developer_instructions)}"])
     pii_url = ctx.base_env.get("ICODEX_APP_SERVER_OPENAI_BASE_URL")
     if pii_url and not preset_cli_overrides:
         cmd.extend(["-c", f"openai_base_url={toml_lite.format_toml_value(pii_url)}"])
@@ -734,7 +776,9 @@ async def _run_via_exec_fallback(
         schema_tmp_path.write_text(json.dumps(output_schema), encoding="utf-8")
         cmd.extend(["--output-schema", str(schema_tmp_path)])
 
-    cmd.append(prompt)
+    # Terminate options with `--` so prompts starting with `-` or matching subcommand names
+    # (e.g. `--dangerously-bypass-approvals-and-sandbox`, `review`, `help`) cannot inject CLI flags.
+    cmd.extend(["--", prompt])
 
     proc_env = dict(ctx.base_env)
     proc_env["CODEX_HOME"] = str(codex_home)
@@ -898,19 +942,24 @@ async def handle_icodex_run(
     wt_branch: str | None = None
     run_cwd = cwd
     if use_worktree:
-        repo_root, wt_path, wt_branch = _create_git_worktree(
-            cwd, worktree_branch_req, ctx.security.allowed_roots
+        repo_root, wt_path, wt_branch = await asyncio.to_thread(
+            _create_git_worktree, cwd, worktree_branch_req, ctx.security.allowed_roots
         )
         run_cwd = wt_path
 
-    codex_home = _prepare_home(ctx, profile, run_cwd)
-    thread_config = _build_thread_config(
-        ctx,
-        codex_home,
-        profile,
-        preset_config=preset.to_thread_config() if preset else None,
-        disable_nested_mcp=disable_nested_mcp,
-    )
+    try:
+        codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, run_cwd)
+        thread_config = _build_thread_config(
+            ctx,
+            codex_home,
+            profile,
+            preset_config=preset.to_thread_config() if preset else None,
+            disable_nested_mcp=disable_nested_mcp,
+        )
+    except BaseException:
+        if use_worktree and not keep_worktree and repo_root is not None and wt_path is not None and wt_branch is not None:
+            await asyncio.to_thread(_remove_git_worktree, repo_root, wt_path, wt_branch)
+        raise
 
     async def _runner(job: Job) -> dict[str, Any]:
         try:
@@ -923,10 +972,14 @@ async def handle_icodex_run(
                     codex_home=codex_home,
                     profile=profile,
                     sandbox_mode=sandbox_mode,
+                    network_access=network_access,
+                    writable_roots=writable_roots,
                     model=effective_model,
                     reasoning_effort=reasoning_effort,
                     preset_cli_overrides=preset.to_cli_overrides() if preset else [],
                     ephemeral=ephemeral,
+                    disable_nested_mcp=disable_nested_mcp,
+                    developer_instructions=developer_instructions,
                     output_schema=output_schema,
                 )
             else:
@@ -957,7 +1010,7 @@ async def handle_icodex_run(
             return res
         finally:
             if use_worktree and not keep_worktree and repo_root is not None and wt_path is not None and wt_branch is not None:
-                _remove_git_worktree(repo_root, wt_path, wt_branch)
+                await asyncio.to_thread(_remove_git_worktree, repo_root, wt_path, wt_branch)
 
     return await ctx.jobs.start_and_await(
         kind="run",
@@ -996,7 +1049,26 @@ async def handle_icodex_exec_command(
     profile = ctx.security.resolve_context_profile(args.get("context_profile"))
     network_access = bool(args.get("network_access", False))
     writable_roots = ctx.security.validate_writable_roots(args.get("writable_roots"), cwd)
-    codex_home = _prepare_home(ctx, profile, cwd)
+    timeout_ms = _parse_optional_int(args.get("timeout_ms"), "timeout_ms", min_val=100)
+    output_bytes_cap = _parse_optional_int(args.get("output_bytes_cap"), "output_bytes_cap", min_val=256)
+
+    sanitized_env: dict[str, str] | None = None
+    if "env" in args and args["env"] is not None:
+        raw_env = args["env"]
+        if not isinstance(raw_env, dict):
+            raise PolicyError("invalid_arguments", "'env' must be an object of string key-value pairs")
+        sanitized_env = {}
+        for k, v in raw_env.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise PolicyError("invalid_arguments", "'env' keys and values must be strings")
+            if k in _RESERVED_EXEC_ENV_KEYS:
+                raise PolicyError(
+                    "forbidden_env_override",
+                    f"Overriding reserved environment variable '{k}' is forbidden",
+                )
+            sanitized_env[k] = v
+
+    codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
 
     proc = await ctx.pool.acquire(
         codex_home,
@@ -1015,12 +1087,12 @@ async def handle_icodex_exec_command(
             writable_roots=writable_roots,
         ),
     }
-    if isinstance(args.get("timeout_ms"), int):
-        params["timeoutMs"] = args["timeout_ms"]
-    if isinstance(args.get("output_bytes_cap"), int):
-        params["outputBytesCap"] = args["output_bytes_cap"]
-    if isinstance(args.get("env"), dict):
-        params["env"] = {str(k): str(v) for k, v in args["env"].items()}
+    if timeout_ms is not None:
+        params["timeoutMs"] = timeout_ms
+    if output_bytes_cap is not None:
+        params["outputBytesCap"] = output_bytes_cap
+    if sanitized_env is not None:
+        params["env"] = sanitized_env
 
     timeout_sec = max(30.0, (params.get("timeoutMs", 60000) / 1000.0) + 15.0)
     resp = await proc.request("command/exec", params, timeout=timeout_sec)
@@ -1073,6 +1145,11 @@ async def handle_icodex_review(
         raise PolicyError("invalid_arguments", f"Invalid target_type: {target_type}")
 
     explicit_model = args.get("model") if isinstance(args.get("model"), str) and args.get("model") else None
+    reasoning_effort = (
+        args.get("reasoning_effort")
+        if isinstance(args.get("reasoning_effort"), str) and args.get("reasoning_effort")
+        else None
+    )
     router_preset_name = args.get("router_preset")
     preset = None
     if isinstance(router_preset_name, str) and router_preset_name:
@@ -1081,7 +1158,7 @@ async def handle_icodex_review(
     effective_provider = preset.model_provider if preset else None
     timeout_seconds = _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout)
     async_mode = bool(args.get("async_mode", False))
-    codex_home = _prepare_home(ctx, profile, cwd)
+    codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
     thread_config = _build_thread_config(
         ctx,
         codex_home,
@@ -1089,6 +1166,8 @@ async def handle_icodex_review(
         preset_config=preset.to_thread_config() if preset else None,
         disable_nested_mcp=True,
     )
+    if reasoning_effort:
+        thread_config["model_reasoning_effort"] = reasoning_effort
 
     async def _runner(job: Job) -> dict[str, Any]:
         proc = await ctx.pool.acquire(
@@ -1113,6 +1192,13 @@ async def handle_icodex_review(
             base_thread_id = tobj.get("id") if isinstance(tobj, dict) else None
             if not isinstance(base_thread_id, str) or not base_thread_id:
                 raise AppServerError("thread/start did not return thread.id for review")
+        else:
+            if proc.has_active_collector(base_thread_id):
+                raise PolicyError(
+                    "thread_busy",
+                    f"Thread '{base_thread_id}' already has an active turn in progress",
+                )
+            proc.clear_early_events(base_thread_id)
 
         review_resp = await proc.request(
             "review/start",
@@ -1155,6 +1241,7 @@ async def handle_icodex_review(
 
         try:
             await collector.done.wait()
+            await collector.flush_progress()
             job.partial_text = collector.final_text
             terminal = collector.terminal_turn or {}
             return {
@@ -1164,6 +1251,9 @@ async def handle_icodex_review(
                 "turn_id": review_turn_id,
                 "target": target,
                 "text": collector.final_text,
+                "model": effective_model,
+                "model_provider": effective_provider,
+                "reasoning_effort": reasoning_effort,
                 "cwd": str(cwd),
                 "sandbox": sandbox_mode,
                 "declined_server_requests": collector.declined_requests,
@@ -1203,7 +1293,9 @@ async def _run_profile_subcommand(
             raise PolicyError("invalid_arguments", f"Invalid task_id '{task_id}'")
 
     cwd = ctx.security.validate_cwd(cwd_arg, ctx.startup_cwd)
-    codex_home = prepare_project_home(ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin)
+    codex_home = await asyncio.to_thread(
+        prepare_project_home, ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin
+    )
     runner_script = ctx.profile_runner
     if not runner_script.is_file():
         raise PolicyError("runner_missing", f"Profile runner not found: {runner_script}")
@@ -1348,7 +1440,8 @@ async def handle_icodex_list_models(
 ) -> dict[str, Any]:
     cwd = ctx.security.validate_cwd(args.get("cwd"), ctx.startup_cwd)
     profile = ctx.security.resolve_context_profile(args.get("context_profile"))
-    codex_home = _prepare_home(ctx, profile, cwd)
+    limit = _parse_optional_int(args.get("limit"), "limit", min_val=1, max_val=200)
+    codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
     proc = await ctx.pool.acquire(
         codex_home, cwd, ctx.base_env, ctx.security.child_recursion_env()
     )
@@ -1357,8 +1450,8 @@ async def handle_icodex_list_models(
         params["includeHidden"] = bool(args["include_hidden"])
     if isinstance(args.get("model_provider"), str) and args["model_provider"]:
         params["modelProvider"] = args["model_provider"]
-    if isinstance(args.get("limit"), int):
-        params["limit"] = args["limit"]
+    if limit is not None:
+        params["limit"] = limit
     if isinstance(args.get("cursor"), str) and args["cursor"]:
         params["cursor"] = args["cursor"]
 
@@ -1379,15 +1472,16 @@ async def handle_icodex_threads(
         raise PolicyError("invalid_arguments", f"Invalid action '{action}'; want list|read|archive")
     cwd = ctx.security.validate_cwd(args.get("cwd"), ctx.startup_cwd)
     profile = ctx.security.resolve_context_profile(args.get("context_profile"))
-    codex_home = _prepare_home(ctx, profile, cwd)
+    limit = _parse_optional_int(args.get("limit"), "limit", min_val=1, max_val=100)
+    codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
     proc = await ctx.pool.acquire(
         codex_home, cwd, ctx.base_env, ctx.security.child_recursion_env()
     )
 
     if action == "list":
         params: dict[str, Any] = {}
-        if isinstance(args.get("limit"), int):
-            params["limit"] = args["limit"]
+        if limit is not None:
+            params["limit"] = limit
         if isinstance(args.get("cursor"), str) and args["cursor"]:
             params["cursor"] = args["cursor"]
         if isinstance(args.get("search_term"), str) and args["search_term"]:
@@ -1485,13 +1579,14 @@ async def handle_icodex_status(ctx: RuntimeContext, _args: dict[str, Any]) -> di
         version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else "dev"
     )
     auth_file = ctx.shared_dir / "auth.json"
+    codex_version = await asyncio.to_thread(_detect_codex_version, ctx.codex_bin)
     return {
         "server_name": "icodex-mcp",
         "server_version": __version__,
         "icodex_version": icodex_version,
         "codex_bin": str(ctx.codex_bin),
         "codex_bin_executable": ctx.codex_bin.is_file() and os.access(ctx.codex_bin, os.X_OK),
-        "codex_version": _detect_codex_version(ctx.codex_bin),
+        "codex_version": codex_version,
         "transport": ctx.transport,
         "policy": {
             "default_sandbox": ctx.security.default_sandbox,

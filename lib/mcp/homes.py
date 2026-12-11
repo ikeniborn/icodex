@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,8 +87,6 @@ def _ensure_symlink(link_path: Path, target: Path) -> None:
         link_path.unlink(missing_ok=True)
     elif link_path.exists():
         if link_path.is_dir():
-            import shutil
-
             shutil.rmtree(link_path)
         else:
             link_path.unlink()
@@ -246,11 +245,13 @@ def prepare_minimal_home(
         rules_no_prompt = shared_dir / "rules-no-prompt"
         if rules_no_prompt.is_dir():
             _ensure_symlink(home_dir / "rules", rules_no_prompt)
-        # Ensure heavy files from any prior layout are never present in minimal home
+        # Ensure heavy files/dirs from any prior layout are never present in minimal home
         for unwanted in ("AGENTS.md", "hooks.json", "hooks", "plugins", "skills", "agents", "profiles"):
             p = home_dir / unwanted
             if p.is_symlink() or p.is_file():
                 p.unlink(missing_ok=True)
+            elif p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
         config_text = _render_minimal_config(shared_dir, codex_bin)
         _write_if_changed(home_dir / "config.toml", config_text)
     return home_dir
@@ -288,15 +289,40 @@ def prepare_project_home(
         if rules_src.is_dir():
             _ensure_symlink(home_dir / "rules", rules_src)
 
-        # Build config.toml from shared template if absent, then normalize for non-interactive MCP
+        # Sync config.toml from shared template while preserving any existing [projects.*] trust blocks
         config_path = home_dir / "config.toml"
         template_path = shared_dir / "config.toml"
+        existing_trust_blocks: list[str] = []
         if config_path.is_file():
-            config_text = config_path.read_text(encoding="utf-8")
-        elif template_path.is_file():
+            existing_text = config_path.read_text(encoding="utf-8")
+            cur_header: str | None = None
+            cur_lines: list[str] = []
+            for line in existing_text.splitlines():
+                if re.match(r"^\s*\[", line):
+                    if cur_header is not None:
+                        existing_trust_blocks.append("\n".join(cur_lines))
+                    if re.match(r'^\s*\[projects\.', line):
+                        cur_header = line.strip()
+                        cur_lines = [line]
+                    else:
+                        cur_header = None
+                        cur_lines = []
+                elif cur_header is not None:
+                    cur_lines.append(line)
+            if cur_header is not None:
+                existing_trust_blocks.append("\n".join(cur_lines))
+
+        if template_path.is_file():
             config_text = template_path.read_text(encoding="utf-8")
+        elif config_path.is_file():
+            config_text = config_path.read_text(encoding="utf-8")
         else:
             config_text = ""
+
+        for block in existing_trust_blocks:
+            first_line = block.splitlines()[0].strip()
+            if first_line and first_line not in config_text:
+                config_text = config_text.rstrip("\n") + "\n\n" + block + "\n"
 
         # Enforce non-interactive baseline (per-call sandboxPolicy overrides at turn level)
         config_text = _upsert_toml_toplevel_key(config_text, "sandbox_mode", '"read-only"')
@@ -345,9 +371,18 @@ def list_router_presets(shared_dir: Path, env: Mapping[str, str]) -> list[dict[s
                 if isinstance(pval, dict):
                     ek = pval.get("env_key")
                     if isinstance(ek, str) and ek:
-                        env_keys.append(ek)
-                        if not env.get(ek):
+                        if ek not in env_keys:
+                            env_keys.append(ek)
+                        if not env.get(ek) and ek not in missing_env_keys:
                             missing_env_keys.append(ek)
+                    ehh = pval.get("env_http_headers")
+                    if isinstance(ehh, dict):
+                        for h_env in ehh.values():
+                            if isinstance(h_env, str) and h_env:
+                                if h_env not in env_keys:
+                                    env_keys.append(h_env)
+                                if not env.get(h_env) and h_env not in missing_env_keys:
+                                    missing_env_keys.append(h_env)
         items.append(
             {
                 "name": name,
@@ -404,7 +439,7 @@ def resolve_router_preset(
             if filtered:
                 providers[pid] = filtered
 
-    # Fail closed if any provider's env_key is unset in the environment
+    # Fail closed if any provider's env_key or env_http_headers variable is unset in the environment
     for pid, pcfg in providers.items():
         ek = pcfg.get("env_key")
         if isinstance(ek, str) and ek and not env.get(ek):
@@ -412,6 +447,14 @@ def resolve_router_preset(
                 "missing_provider_env_key",
                 f"Router preset '{preset_name}': provider '{pid}' requires environment variable {ek} to be set",
             )
+        ehh = pcfg.get("env_http_headers")
+        if isinstance(ehh, dict):
+            for header_name, env_name in ehh.items():
+                if isinstance(env_name, str) and env_name and not env.get(env_name):
+                    raise PolicyError(
+                        "missing_provider_env_key",
+                        f"Router preset '{preset_name}': provider '{pid}' header '{header_name}' requires environment variable {env_name} to be set",
+                    )
 
     return RouterPreset(
         name=preset_name,

@@ -24,6 +24,7 @@ class MCPProtocol:
         self.ctx = ctx
         self._in_flight_cancels: dict[str | int, CancelHook] = {}
         self._in_flight_tasks: dict[str | int, asyncio.Task[Any]] = {}
+        self._client_cancelled_ids: set[str | int] = set()
         self.log_level: str = "info"
 
     async def handle_message(
@@ -110,6 +111,8 @@ class MCPProtocol:
         hook = self._in_flight_cancels.get(request_id)
         task = self._in_flight_tasks.get(request_id)
         cancelled = False
+        if hook is not None or (task is not None and not task.done()):
+            self._client_cancelled_ids.add(request_id)
         if hook is not None:
             cancelled = True
             with contextlib.suppress(Exception):
@@ -183,6 +186,8 @@ class MCPProtocol:
                 },
             )
         except asyncio.CancelledError:
+            if req_id not in self._client_cancelled_ids:
+                raise
             payload = {
                 "status": "cancelled",
                 "error": {"code": "request_cancelled", "message": "Request cancelled by client"},
@@ -198,6 +203,7 @@ class MCPProtocol:
         finally:
             self._in_flight_cancels.pop(req_id, None)
             self._in_flight_tasks.pop(req_id, None)
+            self._client_cancelled_ids.discard(req_id)
 
     @staticmethod
     def _result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:

@@ -107,7 +107,7 @@ class StdioTransport:
                     break
 
                 if reader is not None:
-                    read_task = asyncio.create_task(reader.readline())
+                    read_task = asyncio.create_task(reader.readuntil(b"\n"))
                 else:
                     raw_line = self._in_stream.readline()
                     if not raw_line:
@@ -132,9 +132,47 @@ class StdioTransport:
                     stop_waiter.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await stop_waiter
-                    raw_line = read_task.result()
+                    try:
+                        raw_line = read_task.result()
+                    except asyncio.IncompleteReadError as exc:
+                        if exc.partial:
+                            raw_line = exc.partial
+                        else:
+                            break
+                    except asyncio.LimitOverrunError as exc:
+                        await self._drain_oversized_line(reader, exc.consumed)
+                        await self.write_message(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": f"Invalid Request: line exceeds {self._stream_limit} bytes",
+                                },
+                            }
+                        )
+                        continue
                 else:
-                    raw_line = await read_task
+                    try:
+                        raw_line = await read_task
+                    except asyncio.IncompleteReadError as exc:
+                        if exc.partial:
+                            raw_line = exc.partial
+                        else:
+                            break
+                    except asyncio.LimitOverrunError as exc:
+                        await self._drain_oversized_line(reader, exc.consumed)
+                        await self.write_message(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": f"Invalid Request: line exceeds {self._stream_limit} bytes",
+                                },
+                            }
+                        )
+                        continue
 
                 if not raw_line:
                     break
@@ -154,3 +192,18 @@ class StdioTransport:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
             self._tasks.clear()
         self._closed = True
+
+    async def _drain_oversized_line(
+        self, reader: asyncio.StreamReader, initial_consumed: int
+    ) -> None:
+        if initial_consumed > 0:
+            with contextlib.suppress(asyncio.IncompleteReadError):
+                await reader.readexactly(initial_consumed)
+        while True:
+            try:
+                await reader.readuntil(b"\n")
+                return
+            except asyncio.LimitOverrunError as exc:
+                await reader.readexactly(exc.consumed)
+            except asyncio.IncompleteReadError:
+                return

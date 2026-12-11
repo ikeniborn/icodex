@@ -18,8 +18,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lib.mcp.app_server_client import AppServerPool
-from lib.mcp.homes import prepare_minimal_home, prepare_project_home
+from lib.mcp.app_server_client import AppServerPool, AppServerProcess, TurnCollector
+from lib.mcp.homes import prepare_minimal_home, prepare_project_home, resolve_router_preset
 from lib.mcp.jobs import JobManager
 from lib.mcp.protocol import MCPProtocol
 from lib.mcp.security import PolicyError, SecurityConfig
@@ -102,7 +102,11 @@ def run_turn_async(thread_id, turn_id, prompt, model, effort, sandbox_policy, th
         ]
         results = {}
         for m in methods:
-            results[m] = ask_client(m, {"threadId": thread_id, "turnId": turn_id})
+            if m in ("applyPatchApproval", "execCommandApproval"):
+                # Real Codex sends conversationId rather than threadId for legacy patch/exec approvals
+                results[m] = ask_client(m, {"conversationId": thread_id, "callId": "c1"})
+            else:
+                results[m] = ask_client(m, {"threadId": thread_id, "turnId": turn_id})
         text = json.dumps({"declines": results}, sort_keys=True)
         send({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id, "itemId": "i1", "delta": text}})
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"type": "agentMessage", "text": text}}})
@@ -233,8 +237,9 @@ for raw in sys.stdin:
         rev_tid = f"rev-{tid}"
         target = params.get("target") or {}
         send({"id": req_id, "result": {"reviewThreadId": rev_tid, "turn": {"id": turn_id, "status": "inProgress"}}})
-        def _finish_review(rtid=rev_tid, t_id=turn_id, tgt=target):
-            txt = f"REVIEW_OK target={tgt.get('type')} branch={tgt.get('branch', '')} sha={tgt.get('sha', '')}"
+        def _finish_review(rtid=rev_tid, t_id=turn_id, tgt=target, meta=threads.get(tid, {})):
+            effort = (meta.get("config") or {}).get("model_reasoning_effort", "")
+            txt = f"REVIEW_OK target={tgt.get('type')} branch={tgt.get('branch', '')} sha={tgt.get('sha', '')} effort={effort}"
             send({"method": "item/completed", "params": {"threadId": rtid, "turnId": t_id, "item": {"type": "agentMessage", "text": txt}}})
             send({"method": "turn/completed", "params": {"threadId": rtid, "turnId": t_id, "turn": {"id": t_id, "status": "completed"}}})
         threading.Thread(target=_finish_review, daemon=True).start()
@@ -627,6 +632,147 @@ class TestMcpAppServerIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(err2, sc2)
         pid2 = json.loads(sc2["text"])["pid"]
         self.assertNotEqual(pid1, pid2)
+
+    async def test_exec_fallback_flag_injection_and_option_forwarding(self) -> None:
+        extra_dir = self.workspace / "extra-writable"
+        extra_dir.mkdir()
+        # Prompt starting with `--` must be separated by `--` and never treated as a CLI flag
+        sc, err = await self._call(
+            "icodex_run",
+            {
+                "prompt": "--dangerously-bypass-approvals-and-sandbox",
+                "backend": "exec",
+                "sandbox": "workspace-write",
+                "network_access": True,
+                "writable_roots": [str(extra_dir)],
+                "developer_instructions": "Be terse",
+                "context_profile": "project",
+                "disable_nested_mcp": True,
+            },
+        )
+        self.assertFalse(err, sc)
+        text = sc["text"]
+        self.assertIn(" -- ", text)
+        self.assertIn(f"--add-dir {extra_dir}", text)
+        self.assertIn("sandbox_workspace_write.network_access=true", text)
+        self.assertIn('developer_instructions="Be terse"', text)
+        self.assertIn("mcp_servers.iwiki.enabled=false", text)
+        self.assertTrue(text.endswith("prompt=--dangerously-bypass-approvals-and-sandbox"))
+
+    async def test_review_effort_int_validation_env_guard_and_thread_safety(self) -> None:
+        # 1. icodex_review forwards reasoning_effort via thread config
+        sc_rev, err_rev = await self._call(
+            "icodex_review",
+            {"target_type": "baseBranch", "branch": "main", "reasoning_effort": "xhigh"},
+        )
+        self.assertFalse(err_rev, sc_rev)
+        self.assertEqual(sc_rev["reasoning_effort"], "xhigh")
+        self.assertIn("effort=xhigh", sc_rev["text"])
+
+        # 2. Boolean/negative integer args and reserved env overrides rejected fail-closed
+        for bad_args in (
+            {"command": ["true"], "timeout_ms": True},
+            {"command": ["true"], "timeout_ms": -5},
+            {"command": ["true"], "output_bytes_cap": False},
+            {"command": ["true"], "env": {"ICODEX_MCP_DEPTH": "0"}},
+            {"command": ["true"], "env": {"ICODEX_MCP_MAX_DEPTH": "99"}},
+            {"command": ["true"], "env": {"CODEX_HOME": "/tmp/evil"}},
+            {"command": ["true"], "env": {"BAD_VAL": 123}},
+        ):
+            sc_b, err_b = await self._call("icodex_exec_command", bad_args)
+            self.assertTrue(err_b, f"expected error for {bad_args}")
+            self.assertIn(sc_b["error"]["code"], ("invalid_arguments", "forbidden_env_override"))
+
+        sc_ml, err_ml = await self._call("icodex_list_models", {"limit": True})
+        self.assertTrue(err_ml)
+        self.assertEqual(sc_ml["error"]["code"], "invalid_arguments")
+
+        sc_th, err_th = await self._call("icodex_threads", {"action": "list", "limit": False})
+        self.assertTrue(err_th)
+        self.assertEqual(sc_th["error"]["code"], "invalid_arguments")
+
+        # 3. Stale early events on a resumed thread do not prematurely finish the next turn,
+        # and concurrent turns on the same thread_id fail closed with thread_busy.
+        sc_seed, err_seed = await self._call("icodex_run", {"prompt": "seed thread"})
+        self.assertFalse(err_seed, sc_seed)
+        tid = sc_seed["thread_id"]
+        proc = next(iter(self.pool._processes.values()))
+        await proc._dispatch_message(
+            {
+                "method": "turn/completed",
+                "params": {"threadId": tid, "turn": {"id": "stale-old-turn", "status": "completed"}},
+            }
+        )
+        # Start a slow turn on tid in async mode; stale event must NOT complete it immediately
+        sc_slow, err_slow = await self._call(
+            "icodex_run",
+            {"prompt": "SLOW_COMPLETE", "thread_id": tid, "async_mode": True},
+        )
+        self.assertFalse(err_slow, sc_slow)
+        self.assertEqual(sc_slow["status"], "running")
+
+        # Concurrent run on the same active thread_id must fail closed with thread_busy
+        sc_busy, err_busy = await self._call(
+            "icodex_run",
+            {"prompt": "second concurrent turn", "thread_id": tid},
+        )
+        self.assertTrue(err_busy, sc_busy)
+        self.assertEqual(sc_busy["error"]["code"], "thread_busy")
+
+        # Finish the original slow turn cleanly
+        sc_done, err_done = await self._call(
+            "icodex_job_wait", {"job_id": sc_slow["job_id"], "timeout_seconds": 5.0}
+        )
+        self.assertFalse(err_done, sc_done)
+        self.assertEqual(sc_done["status"], "completed")
+        self.assertEqual(sc_done["text"], "part-1 part-2")
+
+    async def test_start_cancellation_cleans_up_process_and_homes_sync(self) -> None:
+        # 1. Cancelling AppServerProcess.start() via CancelledError must terminate child process
+        slow_script = self.workspace / "hang_init.py"
+        slow_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+        proc = AppServerProcess(["python3", str(slow_script)], cwd=self.workspace, env=dict(os.environ))
+        task = asyncio.create_task(proc.start(init_timeout=10.0))
+        await asyncio.sleep(0.15)
+        pid = proc.pid
+        self.assertIsNotNone(pid)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+        # 2. prepare_minimal_home removes real unwanted dirs; prepare_project_home syncs shared config
+        min_home = prepare_minimal_home(self.homes_dir, self.shared_dir, self.mock_codex)
+        rogue_dir = min_home / "hooks"
+        rogue_dir.mkdir(exist_ok=True)
+        (rogue_dir / "x.py").write_text("# rogue\n", encoding="utf-8")
+        prepare_minimal_home(self.homes_dir, self.shared_dir, self.mock_codex)
+        self.assertFalse(rogue_dir.exists())
+
+        proj_home = prepare_project_home(self.homes_dir, self.shared_dir, self.workspace, self.mock_codex)
+        (self.shared_dir / "config.toml").write_text(
+            (self.shared_dir / "config.toml").read_text(encoding="utf-8")
+            + '\n[model_providers.new_prov]\nbase_url = "https://example.invalid/v1"\n',
+            encoding="utf-8",
+        )
+        prepare_project_home(self.homes_dir, self.shared_dir, self.workspace, self.mock_codex)
+        synced = (proj_home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("[model_providers.new_prov]", synced)
+        self.assertIn(f'[projects."{self.workspace.resolve()}"]', synced)
+
+        # 3. resolve_router_preset fails closed on missing env_http_headers variable
+        (self.shared_dir / "router.toml").write_text(
+            (self.shared_dir / "router.toml").read_text(encoding="utf-8")
+            + '\n[presets.hdr-only]\nmodel = "m1"\nmodel_provider = "hp"\n'
+            + '[presets.hdr-only.providers.hp]\nbase_url = "https://example.invalid/v1"\n'
+            + 'env_http_headers = { "X-Api-Key" = "MISSING_HDR_TOKEN" }\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(PolicyError) as ctx_err:
+            resolve_router_preset(self.shared_dir, "hdr-only", {})
+        self.assertEqual(ctx_err.exception.code, "missing_provider_env_key")
 
 
 if __name__ == "__main__":

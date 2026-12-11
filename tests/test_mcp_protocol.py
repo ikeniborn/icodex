@@ -431,9 +431,13 @@ class TestStreamableHttpTransport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data)["status"], "ok")
 
-        # 11. Chunked Transfer-Encoding POST works on /mcp
+        # 11. Chunked Transfer-Encoding POST works on /mcp (including chunk trailers)
         ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 55, "method": "ping"}).encode("utf-8")
-        chunked_body = f"{len(ping_bytes):x}\r\n".encode("ascii") + ping_bytes + b"\r\n0\r\n\r\n"
+        chunked_body = (
+            f"{len(ping_bytes):x}\r\n".encode("ascii")
+            + ping_bytes
+            + b"\r\n0\r\nX-Trailer: ok\r\n\r\n"
+        )
         status, _, data = await asyncio.to_thread(
             self._raw_http,
             "POST",
@@ -447,6 +451,192 @@ class TestStreamableHttpTransport(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data)["id"], 55)
+
+        # 12. Negative/malformed chunk size and negative Content-Length -> 400 (never 500 or 413)
+        for bad_chunk in (b"-1\r\n\r\n", b"zz\r\n\r\n"):
+            status, _, _ = await asyncio.to_thread(
+                self._raw_http,
+                "POST",
+                "/mcp",
+                {
+                    "Content-Type": "application/json",
+                    "Transfer-Encoding": "chunked",
+                    "Authorization": f"Bearer {self.token}",
+                },
+                bad_chunk,
+            )
+            self.assertEqual(status, 400, f"bad chunk {bad_chunk!r} must return 400")
+
+        status, _, _ = await asyncio.to_thread(
+            self._raw_http,
+            "POST",
+            "/mcp",
+            {
+                "Content-Type": "application/json",
+                "Content-Length": "-5",
+                "Authorization": f"Bearer {self.token}",
+            },
+            b"",
+        )
+        self.assertEqual(status, 400)
+
+        # 13. JSON-RPC batch array supported over Streamable HTTP (empty batch -> 400)
+        batch_bytes = json.dumps(
+            [
+                {"jsonrpc": "2.0", "id": 71, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 72, "method": "ping"},
+            ]
+        ).encode("utf-8")
+        status, _, data = await asyncio.to_thread(
+            self._raw_http,
+            "POST",
+            "/mcp",
+            {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.token}",
+            },
+            batch_bytes,
+        )
+        self.assertEqual(status, 200)
+        batch_resps = json.loads(data)
+        self.assertIsInstance(batch_resps, list)
+        self.assertEqual([r["id"] for r in batch_resps], [71, 72])
+
+        status, _, _ = await asyncio.to_thread(
+            self._raw_http,
+            "POST",
+            "/mcp",
+            {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.token}",
+            },
+            b"[]",
+        )
+        self.assertEqual(status, 400)
+
+
+class TestStdioResilienceAndPiiIsolation(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio_oversized_line_returns_error_and_recovers(self) -> None:
+        from lib.mcp.transport_stdio import StdioTransport
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pool = AppServerPool(Path("/bin/true"))
+            ctx = RuntimeContext(
+                icodex_root=REPO_ROOT,
+                shared_dir=base / "shared",
+                homes_dir=base / "homes",
+                codex_bin=Path("/bin/true"),
+                startup_cwd=base,
+                security=SecurityConfig(),
+                pool=pool,
+                jobs=JobManager(),
+                base_env={},
+            )
+            proto = MCPProtocol(ctx)
+            r_fd, w_fd = os.pipe()
+            out_r_fd, out_w_fd = os.pipe()
+            in_stream = os.fdopen(r_fd, "rb", buffering=0)
+            out_stream = os.fdopen(out_w_fd, "wb", buffering=0)
+            try:
+                transport = StdioTransport(
+                    proto, in_stream=in_stream, out_stream=out_stream, stream_limit=256
+                )
+                big_line = b'{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + (b"x" * 1024) + b'"}\n'
+                ok_line = b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+                os.write(w_fd, big_line + ok_line)
+                os.close(w_fd)
+                w_fd = -1
+                await transport.serve_forever()
+            finally:
+                if w_fd >= 0:
+                    os.close(w_fd)
+                in_stream.close()
+                out_stream.close()
+            with os.fdopen(out_r_fd, "rb") as out_reader:
+                raw_out = out_reader.read().decode("utf-8")
+            lines = [json.loads(ln) for ln in raw_out.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2, f"expected 2 responses, got {lines}")
+            self.assertEqual(lines[0]["error"]["code"], -32600)
+            self.assertEqual(lines[1]["id"], 2)
+            self.assertEqual(lines[1]["result"], {})
+
+    def test_mcp_sh_isolated_pii_proxy_wiring_no_fd3_leak_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            venv_bin = base / "venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            os.symlink(sys.executable, venv_bin / "python3")
+            fd3_report = base / "fd3.txt"
+            pid_report = base / "pii.pid"
+            fake_pii = base / "fake_pii.py"
+            fake_pii.write_text(
+                "import argparse, os, pathlib, signal, socket, sys, time\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--port', type=int, default=0)\n"
+                "ap.add_argument('--log-dir', required=True)\n"
+                "a = ap.parse_args()\n"
+                "fd3_open = False\n"
+                "try:\n"
+                "    os.fstat(3)\n"
+                "    fd3_open = True\n"
+                "except OSError:\n"
+                "    fd3_open = False\n"
+                f"pathlib.Path({str(fd3_report)!r}).write_text('open' if fd3_open else 'closed')\n"
+                f"pathlib.Path({str(pid_report)!r}).write_text(str(os.getpid()))\n"
+                "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                "s.bind(('127.0.0.1', a.port)); s.listen(5)\n"
+                "pathlib.Path(a.log_dir, 'server.port').write_text(str(s.getsockname()[1]))\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "while True:\n"
+                "    time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+            script = (
+                f'set -euo pipefail\n'
+                f'ICODEX_ROOT="{REPO_ROOT}"\n'
+                f'source "$ICODEX_ROOT/lib/core/logging.sh"\n'
+                f'source "$ICODEX_ROOT/lib/core/init.sh"\n'
+                f'source "$ICODEX_ROOT/lib/config/env.sh"\n'
+                f'source "$ICODEX_ROOT/lib/pii-proxy/detect.sh"\n'
+                f'source "$ICODEX_ROOT/lib/launcher/launch.sh"\n'
+                f'source "$ICODEX_ROOT/lib/mcp/mcp.sh"\n'
+                f'ICODEX_PII_PROXY_VENV="{base / "venv"}"\n'
+                f'ICODEX_PII_PROXY_SERVER_SCRIPT="{fake_pii}"\n'
+                f'ICODEX_USE_PII_PROXY_FLAG=1\n'
+                f'ICODEX_MCP_ARGS=(--codex-bin /bin/true)\n'
+                f'exec 3>&1 1>&2\n'
+                f'run_mcp_server\n'
+            )
+            req = json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "icodex_status", "arguments": {}}}
+            ) + "\n"
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                input=req,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, f"stdout polluted: {proc.stdout!r}")
+            sc = json.loads(lines[0])["result"]["structuredContent"]
+            self.assertTrue(sc["auth"]["pii_proxy_active"])
+            self.assertEqual(fd3_report.read_text(encoding="utf-8"), "closed")
+            pii_pid = int(pid_report.read_text(encoding="utf-8"))
+            # Verify PII proxy process was terminated on exit
+            import time
+
+            for _ in range(20):
+                try:
+                    os.kill(pii_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            else:
+                self.fail(f"PII proxy PID {pii_pid} leaked after MCP server exit")
 
 
 if __name__ == "__main__":

@@ -68,7 +68,11 @@ main() {
   trap 'proxy_cleanup; exit 130' INT
   trap 'proxy_cleanup; exit 143' TERM
   if (( ! ICODEX_DISABLE_PROXY )); then
-    proxy_ensure || return 1
+    if [[ "$ICODEX_CMD" == "mcp-server" ]]; then
+      proxy_ensure 3>&- || return 1
+    else
+      proxy_ensure || return 1
+    fi
   fi
 
   case "$ICODEX_CMD" in

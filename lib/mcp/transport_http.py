@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import secrets
 import sys
 from typing import Any
@@ -27,6 +28,15 @@ from .security import (
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_HEADER_BYTES = 64 * 1024
+_HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]+$")
+
+
+class _BadRequestError(Exception):
+    pass
+
+
+class _BodyTooLargeError(Exception):
+    pass
 
 
 class StreamableHttpTransport:
@@ -56,11 +66,19 @@ class StreamableHttpTransport:
         self.max_body_bytes = max_body_bytes
         self._server: asyncio.AbstractServer | None = None
         self._sessions: set[str] = set()
+        self._client_tasks: set[asyncio.Task[None]] = set()
         self.bound_port: int | None = None
 
     async def start(self) -> tuple[str, int]:
+        def _spawn_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            task = asyncio.create_task(self._handle_client(reader, writer))
+            self._client_tasks.add(task)
+            task.add_done_callback(self._client_tasks.discard)
+
         self._server = await asyncio.start_server(
-            self._handle_client,
+            _spawn_client,
             host=self.host,
             port=self.port,
             limit=MAX_HEADER_BYTES,
@@ -96,6 +114,11 @@ class StreamableHttpTransport:
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
             self._server = None
+        if self._client_tasks:
+            for task in list(self._client_tasks):
+                task.cancel()
+            await asyncio.gather(*list(self._client_tasks), return_exceptions=True)
+            self._client_tasks.clear()
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -108,6 +131,7 @@ class StreamableHttpTransport:
                 await writer.wait_closed()
             return
 
+        headers_sent = False
         try:
             head_text = raw_head[:-4].decode("latin-1")
             lines = head_text.split("\r\n")
@@ -178,9 +202,6 @@ class StreamableHttpTransport:
             te = headers.get("transfer-encoding", "").lower()
             if "chunked" in te:
                 body = await self._read_chunked_body(reader)
-                if body is None:
-                    await self._send_json(writer, 413, {"error": "Request body exceeds limit"})
-                    return
             else:
                 cl_raw = headers.get("content-length", "0")
                 try:
@@ -188,7 +209,10 @@ class StreamableHttpTransport:
                 except ValueError:
                     await self._send_json(writer, 400, {"error": "Invalid Content-Length"})
                     return
-                if content_length < 0 or content_length > self.max_body_bytes:
+                if content_length < 0:
+                    await self._send_json(writer, 400, {"error": "Invalid Content-Length"})
+                    return
+                if content_length > self.max_body_bytes:
                     await self._send_json(writer, 413, {"error": "Request body exceeds limit"})
                     return
                 body = await asyncio.wait_for(reader.readexactly(content_length), timeout=30.0)
@@ -216,14 +240,39 @@ class StreamableHttpTransport:
                 await self._send_json(writer, 404, {"error": "Unknown Mcp-Session-Id"})
                 return
 
-            accept = headers.get("accept", "")
-            wants_sse = "text/event-stream" in accept and isinstance(msg, dict) and "id" in msg
-
             resp_headers: dict[str, str] = {}
             if sid:
                 resp_headers["Mcp-Session-Id"] = sid
 
+            if isinstance(msg, list):
+                if not msg:
+                    await self._send_json(
+                        writer,
+                        400,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid Request: empty batch"},
+                        },
+                        extra_headers=resp_headers,
+                    )
+                    return
+                responses = []
+                for item in msg:
+                    item_resp = await self.protocol.handle_message(item)
+                    if item_resp is not None:
+                        responses.append(item_resp)
+                if not responses:
+                    await self._send_empty(writer, 202, extra_headers=resp_headers)
+                else:
+                    await self._send_json(writer, 200, responses, extra_headers=resp_headers)
+                return
+
+            accept = headers.get("accept", "")
+            wants_sse = "text/event-stream" in accept and isinstance(msg, dict) and "id" in msg
+
             if wants_sse:
+                headers_sent = True
                 await self._handle_sse_request(writer, msg, resp_headers)
                 return
 
@@ -232,40 +281,62 @@ class StreamableHttpTransport:
                 await self._send_empty(writer, 202, extra_headers=resp_headers)
             else:
                 await self._send_json(writer, 200, response, extra_headers=resp_headers)
-        except asyncio.IncompleteReadError:
-            await self._send_json(writer, 400, {"error": "Incomplete request body"})
+        except _BodyTooLargeError:
+            if not headers_sent:
+                await self._send_json(writer, 413, {"error": "Request body exceeds limit"})
+        except (_BadRequestError, asyncio.IncompleteReadError):
+            if not headers_sent:
+                await self._send_json(writer, 400, {"error": "Bad or incomplete request body"})
+        except asyncio.TimeoutError:
+            if not headers_sent:
+                await self._send_json(writer, 408, {"error": "Request Timeout"})
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                await self._send_json(
-                    writer,
-                    500,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32603, "message": f"Internal error: {exc}"},
-                    },
-                )
+            if not headers_sent:
+                with contextlib.suppress(Exception):
+                    await self._send_json(
+                        writer,
+                        500,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                        },
+                    )
         finally:
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
 
-    async def _read_chunked_body(self, reader: asyncio.StreamReader) -> bytes | None:
+    async def _read_chunked_body(self, reader: asyncio.StreamReader) -> bytes:
         buf = bytearray()
         while True:
-            size_line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=15.0)
+            try:
+                size_line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=15.0)
+            except asyncio.LimitOverrunError as exc:
+                raise _BadRequestError("Chunk header too long") from exc
             size_str = size_line[:-2].split(b";", 1)[0].strip()
+            if not _HEX_CHUNK_RE.match(size_str):
+                raise _BadRequestError("Invalid chunk size")
             chunk_size = int(size_str, 16)
             if chunk_size == 0:
-                await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=15.0)
-                return bytes(buf)
+                trailer_bytes = 0
+                while True:
+                    try:
+                        trailer = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=15.0)
+                    except asyncio.LimitOverrunError as exc:
+                        raise _BadRequestError("Chunk trailer too long") from exc
+                    if trailer == b"\r\n":
+                        return bytes(buf)
+                    trailer_bytes += len(trailer)
+                    if trailer_bytes > MAX_HEADER_BYTES:
+                        raise _BadRequestError("Chunk trailers exceed limit")
             if len(buf) + chunk_size > self.max_body_bytes:
-                return None
+                raise _BodyTooLargeError("Chunked body exceeds limit")
             chunk = await asyncio.wait_for(reader.readexactly(chunk_size), timeout=30.0)
             buf.extend(chunk)
             crlf = await asyncio.wait_for(reader.readexactly(2), timeout=15.0)
             if crlf != b"\r\n":
-                raise ValueError("Malformed chunk terminator")
+                raise _BadRequestError("Malformed chunk terminator")
 
     async def _handle_sse_request(
         self,
@@ -300,7 +371,7 @@ class StreamableHttpTransport:
         self,
         writer: asyncio.StreamWriter,
         status: int,
-        payload: dict[str, Any],
+        payload: dict[str, Any] | list[Any],
         *,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
@@ -346,6 +417,7 @@ _HTTP_REASONS = {
     403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
+    408: "Request Timeout",
     413: "Payload Too Large",
     500: "Internal Server Error",
 }

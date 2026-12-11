@@ -215,13 +215,15 @@ class JobManager:
             return snap
 
         job.status = "cancelled"
+        had_hook = job.cancel_hook is not None
         if job.cancel_hook is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(job.cancel_hook(), timeout=5.0)
         if job.task is not None and not job.task.done():
-            # Give turn/interrupt a short grace window to finish cleanly before hard cancel
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.shield(job.done_event.wait()), timeout=2.0)
+            if had_hook:
+                # Give turn/interrupt or SIGTERM a short grace window to finish cleanly before hard cancel
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(job.done_event.wait()), timeout=2.0)
             if not job.task.done():
                 job.task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):

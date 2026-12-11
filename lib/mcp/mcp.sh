@@ -91,7 +91,13 @@ run_mcp_server() {
   ICODEX_USE_PII_PROXY_RESOLVED=false
   if (( rc == 0 )) && [[ "${ICODEX_USE_PII_PROXY:-false}" == "true" || "${ICODEX_USE_PII_PROXY_FLAG:-0}" == "1" ]]; then
     ICODEX_USE_PII_PROXY_RESOLVED=true
-    if validate_pii_config && detect_pii_proxy && start_pii_proxy_server; then
+    if validate_pii_config && detect_pii_proxy && {
+      if { : >&3; } 2>/dev/null; then
+        start_pii_proxy_server 3>&-
+      else
+        start_pii_proxy_server
+      fi
+    }; then
       pii_started=true
       export ICODEX_APP_SERVER_OPENAI_BASE_URL="http://127.0.0.1:${PII_PROXY_ACTIVE_PORT}/v1"
     else

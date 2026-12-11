@@ -83,6 +83,8 @@ class TurnCollector:
     terminal_turn: dict[str, Any] | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     progress_steps: int = 0
+    _progress_queue: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    _progress_pump: asyncio.Task[None] | None = None
 
     @property
     def partial_text(self) -> str:
@@ -157,12 +159,31 @@ class TurnCollector:
     def _emit_progress(self, event: str, payload: dict[str, Any]) -> None:
         if self.progress_cb is None:
             return
-        try:
-            res = self.progress_cb(event, payload)
-            if asyncio.iscoroutine(res):
-                asyncio.create_task(res)
-        except Exception:
-            pass
+        self._progress_queue.append((event, payload))
+        if self._progress_pump is None or self._progress_pump.done():
+            try:
+                self._progress_pump = asyncio.create_task(self._drain_progress_queue())
+            except RuntimeError:
+                # No running event loop
+                self._progress_queue.clear()
+
+    async def _drain_progress_queue(self) -> None:
+        while self._progress_queue:
+            event, payload = self._progress_queue.pop(0)
+            if self.progress_cb is None:
+                continue
+            try:
+                res = self.progress_cb(event, payload)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                pass
+
+    async def flush_progress(self) -> None:
+        pump = self._progress_pump
+        if pump is not None and not pump.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(pump), timeout=2.0)
 
 
 class AppServerProcess:
@@ -245,7 +266,7 @@ class AppServerProcess:
             await self.notify("initialized", {})
             self.initialized = True
             self.last_used = time.monotonic()
-        except Exception:
+        except BaseException:
             await self.close()
             raise
 
@@ -293,9 +314,15 @@ class AppServerProcess:
                 f"codex app-server request '{method}' timed out after {timeout}s",
                 code="app_server_timeout",
             ) from exc
-        except Exception:
+        except BaseException:
             self._pending.pop(req_id, None)
             raise
+
+    def has_active_collector(self, thread_id: str) -> bool:
+        return thread_id in self._collectors
+
+    def clear_early_events(self, thread_id: str) -> None:
+        self._early_events.pop(thread_id, None)
 
     def attach_collector(self, thread_id: str, collector: TurnCollector) -> None:
         self._collectors[thread_id] = collector
@@ -369,7 +396,7 @@ class AppServerProcess:
             method = str(msg.get("method", ""))
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             self.declined_requests_total += 1
-            thread_id = params.get("threadId")
+            thread_id = params.get("threadId") or params.get("conversationId")
             if isinstance(thread_id, str) and thread_id in self._collectors:
                 self._collectors[thread_id].declined_requests.append(
                     {"id": req_id, "method": method}
