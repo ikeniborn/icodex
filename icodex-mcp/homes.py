@@ -399,7 +399,7 @@ def _render_iwiki_wiring(
             'bearer_token_env_var = "IWIKI_REMOTE_TOKEN"',
         ]
 
-    cmd = env.get("ICODEX_IWIKI_COMMAND") or shutil.which("iwiki-mcp") or ""
+    cmd = env.get("ICODEX_IWIKI_COMMAND") or shutil.which("iwiki-mcp", path=env.get("PATH")) or ""
     base_dir = env.get("ICODEX_IWIKI_BASE_DIR") or ""
     llm_base_url = env.get("ICODEX_IWIKI_LLM_BASE_URL") or ""
     llm_key = env.get("ICODEX_IWIKI_LLM_KEY") or env.get("IWIKI_LLM_KEY") or ""
@@ -445,7 +445,7 @@ def iwiki_config_summary(env: Mapping[str, str], project_root: Path | None = Non
     """Return non-secret diagnostics describing whether iwiki MCP servers can be wired."""
     remote_url = (env.get("ICODEX_IWIKI_REMOTE_URL") or "").strip()
     remote_token = bool(env.get("ICODEX_IWIKI_REMOTE_TOKEN") or env.get("IWIKI_REMOTE_TOKEN"))
-    cmd = env.get("ICODEX_IWIKI_COMMAND") or shutil.which("iwiki-mcp") or ""
+    cmd = env.get("ICODEX_IWIKI_COMMAND") or shutil.which("iwiki-mcp", path=env.get("PATH")) or ""
     base_dir = bool(env.get("ICODEX_IWIKI_BASE_DIR"))
     llm_base_url = bool(env.get("ICODEX_IWIKI_LLM_BASE_URL"))
     llm_key = bool(env.get("ICODEX_IWIKI_LLM_KEY") or env.get("IWIKI_LLM_KEY"))
@@ -535,13 +535,17 @@ def prepare_project_home(
         template_path = shared_dir / "config.toml"
         existing_trust_blocks: list[str] = []
         if config_path.is_file():
-            existing_text = config_path.read_text(encoding="utf-8")
+            existing_text = _strip_section_region(
+                config_path.read_text(encoding="utf-8"),
+                _IWIKI_REGION_START,
+                _IWIKI_REGION_END,
+            )
             cur_header: str | None = None
             cur_lines: list[str] = []
             for line in existing_text.splitlines():
                 if re.match(r"^\s*\[", line):
                     if cur_header is not None:
-                        existing_trust_blocks.append("\n".join(cur_lines))
+                        existing_trust_blocks.append("\n".join(cur_lines).rstrip())
                     if re.match(r'^\s*\[projects\.', line):
                         cur_header = line.strip()
                         cur_lines = [line]
@@ -551,7 +555,7 @@ def prepare_project_home(
                 elif cur_header is not None:
                     cur_lines.append(line)
             if cur_header is not None:
-                existing_trust_blocks.append("\n".join(cur_lines))
+                existing_trust_blocks.append("\n".join(cur_lines).rstrip())
 
         if template_path.is_file():
             config_text = template_path.read_text(encoding="utf-8")
@@ -573,6 +577,10 @@ def prepare_project_home(
             config_text = _ensure_project_trust_in_text(config_text, cwd.resolve(strict=False))
 
         # Wire [mcp_servers.iwiki-remote] and/or [mcp_servers.iwiki-local] from ICODEX_IWIKI_*
+        # Always strip any prior managed iwiki region so unsetting ICODEX_IWIKI_* cleans it up;
+        # strip unmarked legacy [mcp_servers.iwiki*] only when replacing with managed wiring
+        # (mirroring lib/iwiki/iwiki.sh:ensure_iwiki_wiring).
+        config_text = _strip_section_region(config_text, _IWIKI_REGION_START, _IWIKI_REGION_END)
         iwiki_body, has_remote_iwiki, _has_local_iwiki = _render_iwiki_wiring(project_root, eff_env)
         if iwiki_body:
             config_text = _strip_existing_iwiki_wiring(config_text)
@@ -731,6 +739,8 @@ def resolve_router_preset(
 
 
 def _has_competing_framework_search(node: Any) -> bool:
+    if isinstance(node, list):
+        return any(_has_competing_framework_search(v) for v in node)
     if not isinstance(node, dict):
         return False
     servers = node.get("mcp_servers")
@@ -828,7 +838,7 @@ def resolve_search_policy(
     config_file = codex_home / "config.toml"
     if config_file.is_file():
         try:
-            parsed_cfg = toml_lite.load_file(config_file)
+            parsed_cfg = toml_lite.load_file(config_file, strict=True)
         except Exception as exc:
             raise PolicyError(
                 "search_config_conflict",

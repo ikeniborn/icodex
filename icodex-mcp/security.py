@@ -144,17 +144,31 @@ class SecurityConfig:
         for raw in images:
             if not isinstance(raw, str) or not raw.strip():
                 raise PolicyError("invalid_arguments", "Each item in 'images' must be a non-empty string")
-            if raw.startswith(("https://", "http://")):
-                parsed = urlparse(raw)
-                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            if any(ch in raw for ch in ("\x00", "\r", "\n")):
+                raise PolicyError("invalid_image", "Image path or URL must not contain control characters")
+            low = raw.lower()
+            if low.startswith(("https://", "http://")):
+                try:
+                    parsed = urlparse(raw)
+                    _ = parsed.port
+                except ValueError as exc:
+                    raise PolicyError("invalid_image", f"Invalid image URL: '{raw}'") from exc
+                if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
                     raise PolicyError("invalid_image", f"Invalid image URL: '{raw}'")
                 items.append({"type": "image", "url": raw})
                 continue
-            if raw.startswith("data:"):
-                if not raw.startswith("data:image/") or "," not in raw:
+            if low.startswith("data:"):
+                if not low.startswith("data:image/") or "," not in raw:
                     raise PolicyError(
                         "invalid_image",
                         "Data URL images must start with 'data:image/' and contain a comma separator",
+                    )
+                header, payload = raw.split(",", 1)
+                subtype = header[len("data:image/") :].split(";", 1)[0].strip()
+                if not subtype or not payload.strip():
+                    raise PolicyError(
+                        "invalid_image",
+                        "Data URL images must include a non-empty image subtype and data payload",
                     )
                 items.append({"type": "image", "url": raw})
                 continue

@@ -761,6 +761,11 @@ async def _run_via_app_server(
             fork_params["ephemeral"] = True
         thread_resp = await proc.request("thread/fork", fork_params, timeout=30.0)
     elif thread_id:
+        if ctx.pool.has_active_thread(thread_id):
+            raise PolicyError(
+                "thread_busy",
+                f"Thread '{thread_id}' already has an active turn in progress",
+            )
         resume_params = dict(common_thread_params)
         resume_params["threadId"] = thread_id
         thread_resp = await proc.request("thread/resume", resume_params, timeout=30.0)
@@ -780,7 +785,7 @@ async def _run_via_app_server(
         raise AppServerError("App Server did not return a thread.id")
     job.thread_id = active_thread_id
 
-    if proc.has_active_collector(active_thread_id):
+    if ctx.pool.has_active_thread(active_thread_id) or proc.has_active_collector(active_thread_id):
         raise PolicyError(
             "thread_busy",
             f"Thread '{active_thread_id}' already has an active turn in progress",
@@ -1308,7 +1313,7 @@ async def handle_icodex_exec_command(
         codex_home,
         cwd,
         ctx.base_env,
-        ctx.security.child_recursion_env(),
+        _build_child_extra_env(ctx, profile=profile),
     )
 
     params: dict[str, Any] = {
@@ -1437,7 +1442,7 @@ async def handle_icodex_review(
             if not isinstance(base_thread_id, str) or not base_thread_id:
                 raise AppServerError("thread/start did not return thread.id for review")
         else:
-            if proc.has_active_collector(base_thread_id):
+            if ctx.pool.has_active_thread(base_thread_id) or proc.has_active_collector(base_thread_id):
                 raise PolicyError(
                     "thread_busy",
                     f"Thread '{base_thread_id}' already has an active turn in progress",
@@ -1571,6 +1576,15 @@ async def _run_profile_subcommand(
         if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id):
             raise PolicyError("invalid_arguments", f"Invalid task_id '{task_id}'")
 
+    if model is not None:
+        if not model.strip() or "\x00" in model or model.startswith("-"):
+            raise PolicyError("invalid_arguments", f"Invalid model override '{model}'")
+    if reasoning_effort is not None:
+        if not _TOPIC_RE.match(reasoning_effort):
+            raise PolicyError(
+                "invalid_arguments",
+                f"Invalid reasoning_effort '{reasoning_effort}' (must be lowercase kebab-case)",
+            )
     if router_preset:
         # Fail closed upfront on unknown preset or missing provider env_key
         resolve_router_preset(ctx.shared_dir, router_preset, ctx.base_env)
@@ -1751,7 +1765,7 @@ async def handle_icodex_list_models(
     limit = _parse_optional_int(args.get("limit"), "limit", min_val=1, max_val=200)
     codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
     proc = await ctx.pool.acquire(
-        codex_home, cwd, ctx.base_env, ctx.security.child_recursion_env()
+        codex_home, cwd, ctx.base_env, _build_child_extra_env(ctx, profile=profile)
     )
     params: dict[str, Any] = {}
     if "include_hidden" in args:
@@ -1819,7 +1833,7 @@ async def handle_icodex_threads(
         return {"action": "read", "context_profile": profile, "thread": resp.get("thread", resp)}
 
     if action == "delete":
-        if proc.has_active_collector(thread_id):
+        if ctx.pool.has_active_thread(thread_id) or proc.has_active_collector(thread_id):
             raise PolicyError(
                 "thread_busy",
                 f"Cannot delete thread '{thread_id}' while an active turn is in progress",
@@ -1827,6 +1841,11 @@ async def handle_icodex_threads(
         resp = await proc.request("thread/delete", {"threadId": thread_id}, timeout=30.0)
         return {"action": "delete", "context_profile": profile, "thread_id": thread_id, "deleted": True, "result": resp}
 
+    if ctx.pool.has_active_thread(thread_id) or proc.has_active_collector(thread_id):
+        raise PolicyError(
+            "thread_busy",
+            f"Cannot archive thread '{thread_id}' while an active turn is in progress",
+        )
     resp = await proc.request("thread/archive", {"threadId": thread_id}, timeout=30.0)
     return {"action": "archive", "context_profile": profile, "thread_id": thread_id, "result": resp}
 

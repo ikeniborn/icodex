@@ -1443,6 +1443,272 @@ for raw in sys.stdin:
         self.assertEqual(tu_def["params"]["model"], "gpt-5.4")
         self.assertEqual(tu_def["params"]["effort"], "low")
 
+    async def test_review_regressions_iwiki_pool_collector_search_images_and_hook(self) -> None:
+        # 1. prepare_project_home: repeated subdir calls never wipe [projects.*] via orphan # icodex:iwiki:start,
+        #    unsetting ICODEX_IWIKI_* strips stale wiring, and env["PATH"] is used for iwiki-mcp lookup
+        proj_git = self.workspace / "multi-sub-repo"
+        sub1 = proj_git / "sub1"
+        sub2 = proj_git / "sub2"
+        sub1.mkdir(parents=True)
+        sub2.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=proj_git, check=True)
+        bin_dir = self._test_parent / "custom-iwiki-path"
+        bin_dir.mkdir(exist_ok=True)
+        path_iwiki = bin_dir / "iwiki-mcp"
+        path_iwiki.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path_iwiki.chmod(0o755)
+        env_iwiki = {
+            "PATH": str(bin_dir),
+            "ICODEX_IWIKI_REMOTE_URL": "https://wiki.example.com/mcp",
+            "ICODEX_IWIKI_REMOTE_TOKEN": "tok-remote-1",
+            "ICODEX_IWIKI_BASE_DIR": str(self._test_parent / "wiki-base"),
+            "ICODEX_IWIKI_LLM_BASE_URL": "https://llm.example.com/v1",
+            "ICODEX_IWIKI_LLM_KEY": "tok-llm-1",
+        }
+        h = prepare_project_home(self.homes_dir, self.shared_dir, sub1, self.mock_codex, env=env_iwiki)
+        h = prepare_project_home(self.homes_dir, self.shared_dir, sub2, self.mock_codex, env=env_iwiki)
+        cfg_sub2 = (h / "config.toml").read_text(encoding="utf-8")
+        self.assertIn(f'[projects."{proj_git.resolve()}"]', cfg_sub2)
+        self.assertIn(f'[projects."{sub1.resolve()}"]', cfg_sub2)
+        self.assertIn(f'[projects."{sub2.resolve()}"]', cfg_sub2)
+        self.assertIn(f'command = "{path_iwiki}"', cfg_sub2)
+        self.assertEqual(cfg_sub2.count("# icodex:iwiki:start"), 1)
+        self.assertEqual(cfg_sub2.count("# icodex:iwiki:end"), 1)
+
+        # Unsetting ICODEX_IWIKI_* strips managed iwiki blocks cleanly
+        h = prepare_project_home(self.homes_dir, self.shared_dir, sub2, self.mock_codex, env={})
+        cfg_stripped = (h / "config.toml").read_text(encoding="utf-8")
+        self.assertNotIn("[mcp_servers.iwiki-remote]", cfg_stripped)
+        self.assertNotIn("[mcp_servers.iwiki-local]", cfg_stripped)
+        self.assertNotIn("# icodex:iwiki:start", cfg_stripped)
+        self.assertIn(f'[projects."{sub2.resolve()}"]', cfg_stripped)
+
+        # 2. Cross-pool thread_busy protection (framework search pool vs plain pool)
+        fake_search_bin = self._test_parent / "fw-search-cross-pool"
+        fake_search_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_search_bin.chmod(0o755)
+        self.ctx.base_env = dict(self.base_env)
+        self.ctx.base_env.update(
+            {
+                "ICODEX_SEARCH_MCP_COMMAND": str(fake_search_bin),
+                "ICODEX_SEARCH_API_URL": "https://search.example.com/v1/websearch",
+                "ICODEX_SEARCH_API_ENV_KEY": "ICODEX_TEST_SEARCH_TOKEN",
+                "ICODEX_TEST_SEARCH_TOKEN": "cross-pool-secret-123",
+            }
+        )
+        sc_fw_run, err_fw_run = await self._call(
+            "icodex_run",
+            {"prompt": "STEER_WAIT", "search_mode": "framework", "async_mode": True},
+        )
+        self.assertFalse(err_fw_run, sc_fw_run)
+        fw_tid = sc_fw_run["thread_id"]
+        fw_jid = sc_fw_run["job_id"]
+        try:
+            for tool_name, tool_args in (
+                ("icodex_threads", {"action": "delete", "thread_id": fw_tid}),
+                ("icodex_threads", {"action": "archive", "thread_id": fw_tid}),
+                ("icodex_run", {"prompt": "hijack", "thread_id": fw_tid, "search_mode": "disabled"}),
+                ("icodex_review", {"thread_id": fw_tid, "search_mode": "disabled"}),
+            ):
+                sc_b, err_b = await self._call(tool_name, tool_args)
+                self.assertTrue(err_b, f"expected thread_busy for {tool_name}: {sc_b}")
+                self.assertEqual(sc_b["error"]["code"], "thread_busy")
+        finally:
+            await self._call("icodex_job_cancel", {"job_id": fw_jid})
+
+        # 3. TurnCollector preserves unphased pre-tool messages in commentary when final_answer follows
+        #    and ignores diagnostic error items as tool boundaries
+        from app_server_client import TurnCollector
+
+        tc = TurnCollector(thread_id="t-col")
+        tc.handle_notification(
+            "item/completed",
+            {"item": {"id": "m1", "type": "agentMessage", "text": "Checking files..."}},
+        )
+        tc.handle_notification(
+            "item/completed",
+            {"item": {"id": "c1", "type": "commandExecution", "command": "ls"}},
+        )
+        tc.handle_notification(
+            "item/completed",
+            {"item": {"id": "m2", "type": "agentMessage", "phase": "final_answer", "text": '{"ok": true}'}},
+        )
+        self.assertEqual(tc.final_text, '{"ok": true}')
+        self.assertEqual(tc.commentary, ["Checking files..."])
+
+        tc_err = TurnCollector(thread_id="t-err")
+        tc_err._record_completed_item({"id": "e1", "type": "agent_message", "text": "Part A"})
+        tc_err._record_completed_item({"id": "w1", "type": "error", "message": "deprecation warning"})
+        tc_err._record_completed_item({"id": "e2", "type": "agent_message", "text": "Part B"})
+        self.assertEqual(tc_err.final_text, "Part A\n\nPart B")
+        self.assertEqual(tc_err.commentary, [])
+
+        # 4. resolve_search_policy fails closed on malformed TOML and array-of-tables competing config
+        from homes import resolve_search_policy
+
+        bad_home = self._test_parent / "bad-search-home"
+        bad_home.mkdir(exist_ok=True)
+        for bad_toml in (
+            '[mcp_servers.framework-search\ncommand = "x"\n',
+            'mcp_servers = { "framework-search" = { command = "x" }\n',
+            '[[profiles]]\n[profiles.mcp_servers.framework-search]\ncommand = "x"\n',
+        ):
+            (bad_home / "config.toml").write_text(bad_toml, encoding="utf-8")
+            with self.assertRaises(PolicyError) as ctx_s:
+                resolve_search_policy(bad_home, {"ICODEX_SEARCH_MODE": "disabled"})
+            self.assertEqual(ctx_s.exception.code, "search_config_conflict")
+
+        # 5. validate_images hardening
+        ok_upper = self.ctx.security.validate_images(["HTTPS://example.com/pic.png"], self.workspace)
+        self.assertEqual(ok_upper, [{"type": "image", "url": "HTTPS://example.com/pic.png"}])
+        for bad_img in (
+            "https://example.com/a.png\n",
+            "https://example.com:99999/a.png",
+            "data:image/;base64,abc",
+            "data:image/png;base64,",
+        ):
+            with self.assertRaises(PolicyError) as ctx_img:
+                self.ctx.security.validate_images([bad_img], self.workspace)
+            self.assertEqual(ctx_img.exception.code, "invalid_image")
+
+        # 6. Profile orchestration upfront argument validation & real profile-transition.py hook with override
+        sc_bad_eff, err_bad_eff = await self._call(
+            "icodex_run_task",
+            {"topic": "demo-topic", "task_id": "t1", "cwd": str(self.workspace), "reasoning_effort": "HIGH"},
+        )
+        self.assertTrue(err_bad_eff)
+        self.assertEqual(sc_bad_eff["error"]["code"], "invalid_arguments")
+
+        sc_bad_mod, err_bad_mod = await self._call(
+            "icodex_orchestrate",
+            {"topic": "demo-topic", "cwd": str(self.workspace), "model": "--bad-flag"},
+        )
+        self.assertTrue(err_bad_mod)
+        self.assertEqual(sc_bad_mod["error"]["code"], "invalid_arguments")
+
+        # Real profile-transition.py hook authorization under --router-preset override
+        hook_shared_repo = self._test_parent / "hook-shared-repo"
+        hook_shared_iso = hook_shared_repo / ".codex-isolated"
+        hook_target_repo = self._test_parent / "hook-target-repo"
+        (hook_shared_iso / "profiles").mkdir(parents=True)
+        (hook_target_repo / "docs" / "profiles").mkdir(parents=True)
+        for repo in (hook_shared_repo, hook_target_repo):
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+
+        reg_text = (
+            "schema_version: 1\nregistry_version: 1\ndimensions:\n"
+            "  capability:\n    comparator: gte\n    tiers:\n      - baseline\n      - strong\n"
+            "  context:\n    comparator: gte\n    tiers:\n      - small\n      - medium\n"
+            "  latency:\n    comparator: lte\n    tiers:\n      - low\n      - high\n"
+            "  cost:\n    comparator: lte\n    tiers:\n      - low\n      - high\n"
+            "  throughput:\n    comparator: gte\n    tiers:\n      - low\n      - high\n"
+            "profiles:\n  fast:\n    model: gpt-5.4\n    effort: low\n    capacities:\n"
+            "      capability: strong\n      context: medium\n      latency: low\n      cost: low\n      throughput: high\n"
+        )
+        reg_file = hook_shared_iso / "profiles" / "registry.yaml"
+        reg_file.write_text(reg_text, encoding="utf-8")
+        import hashlib as _hl
+
+        reg_sha = _hl.sha256(reg_file.read_bytes()).hexdigest()
+        (hook_shared_iso / "router.toml").write_text(
+            '[presets.my-gpu]\nmodel = "glm-5"\nmodel_provider = "gpu_edge"\n'
+            '[presets.my-gpu.providers.gpu_edge]\nbase_url = "https://gpu.example/v1"\n'
+            'env_key = "ICODEX_TEST_GPU_TOKEN"\nwire_api = "responses"\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=hook_shared_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "reg"], cwd=hook_shared_repo, check=True)
+        (hook_target_repo / "docs" / "context.md").write_text("# ctx\n", encoding="utf-8")
+        (hook_target_repo / "docs" / "profiles" / "demo-topic.yaml").write_text(
+            f"schema_version: 1\ntopic: demo-topic\nstatus: approved\n"
+            f"registry:\n  authority: icodex-shared\n  path: profiles/registry.yaml\n  sha256: {reg_sha}\n"
+            f"context_inputs:\n  - docs/context.md\n"
+            f"tasks:\n  - id: build\n    requirements:\n"
+            f"      capability: strong\n      context: medium\n      latency: high\n      cost: high\n      throughput: low\n"
+            f"    live_remaining_context: false\n    preferred_profiles:\n      - fast\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=hook_target_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "manifest"], cwd=hook_target_repo, check=True)
+
+        hook_capture = self._test_parent / "hook-decision-capture.json"
+        hook_codex = self._test_parent / "hook-fake-codex"
+        hook_script = REPO_ROOT / ".codex-isolated" / "hooks" / "profile-transition.py"
+        hook_codex.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+argv_record = sys.argv[1:]
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    rid, method, params = msg["id"], msg["method"], msg.get("params", {{}})
+    if method == "initialize":
+        resp = {{"serverInfo": {{"name": "fake", "version": "1"}}}}
+    elif method == "model/list":
+        resp = {{"data": [], "nextCursor": None}}
+    elif method == "thread/start":
+        resp = {{"thread": {{"id": "t-hook", "sessionId": "s-hook"}}}}
+    elif method == "turn/start":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"turn": {{"id": "turn-hook"}}}}}}) + "\\n")
+        sys.stdout.flush()
+        ev = {{"tool_name": "Write", "session_id": "s-hook", "model": params["model"], "cwd": params["cwd"]}}
+        hp = subprocess.run([sys.executable, {str(hook_script)!r}], input=json.dumps(ev), capture_output=True, text=True, env=dict(os.environ))
+        with open({str(hook_capture)!r}, "w", encoding="utf-8") as fh:
+            json.dump({{"argv": argv_record, "rc": hp.returncode, "out": json.loads(hp.stdout)}}, fh)
+        payload = json.dumps({{"transition": "complete", "summary": "hook-ok", "evidence": ["ok"]}})
+        sys.stdout.write(json.dumps({{"method": "turn/completed", "params": {{"turn": {{"id": "turn-hook", "status": "completed", "items": [{{"type": "agentMessage", "text": payload}}]}}}}}}) + "\\n")
+        sys.stdout.flush()
+        continue
+    else:
+        resp = {{}}
+    sys.stdout.write(json.dumps({{"id": rid, "result": resp}}) + "\\n")
+    sys.stdout.flush()
+""",
+            encoding="utf-8",
+        )
+        hook_codex.chmod(0o755)
+        hook_home = prepare_project_home(self.homes_dir, hook_shared_iso, hook_target_repo, hook_codex)
+        hook_env = dict(self.base_env)
+        hook_env["ICODEX_ROOT"] = str(REPO_ROOT)
+        hook_env["CODEX_HOME"] = str(hook_home)
+        hook_env["ICODEX_APP_SERVER_OPENAI_BASE_URL"] = "http://127.0.0.1:29999/v1"
+        p_hook = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "lib" / "profile" / "runner.py"),
+                "run-task",
+                "--target-root",
+                str(hook_target_repo),
+                "--codex-home",
+                str(hook_home),
+                "--shared-root",
+                str(hook_shared_iso),
+                "--binary",
+                str(hook_codex),
+                "--topic",
+                "demo-topic",
+                "--task",
+                "build",
+                "--router-preset",
+                "my-gpu",
+                "--reasoning-effort",
+                "high",
+            ],
+            capture_output=True,
+            text=True,
+            env=hook_env,
+            check=False,
+        )
+        self.assertEqual(p_hook.returncode, 0, p_hook.stderr)
+        hdata = json.loads(hook_capture.read_text(encoding="utf-8"))
+        self.assertEqual(hdata["rc"], 0)
+        self.assertEqual(hdata["out"]["hookSpecificOutput"]["permissionDecision"], "allow")
+        # Custom router preset provider must not inject conflicting -c openai_base_url=<pii_url>
+        self.assertFalse(any("openai_base_url" in a for a in hdata["argv"]), hdata["argv"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

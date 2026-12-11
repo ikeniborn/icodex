@@ -209,7 +209,49 @@ def _assign_nested(root: dict[str, Any], path: list[str], value: Any) -> None:
     target[path[-1]] = value
 
 
-def loads(text: str) -> dict[str, Any]:
+def _validate_balanced(text: str) -> None:
+    in_double = False
+    in_single = False
+    escaped = False
+    bracket_depth = 0
+    brace_depth = 0
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                raise ValueError("Unbalanced ']' in TOML value")
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                raise ValueError("Unbalanced '}' in TOML value")
+    if in_double or in_single or escaped:
+        raise ValueError("Unterminated string in TOML value")
+    if bracket_depth != 0 or brace_depth != 0:
+        raise ValueError("Unbalanced brackets or braces in TOML value")
+
+
+def loads(text: str, *, strict: bool = False) -> dict[str, Any]:
     """Parse a TOML document string into nested dictionaries."""
     root: dict[str, Any] = {}
     current_table: dict[str, Any] = root
@@ -221,8 +263,12 @@ def loads(text: str) -> dict[str, Any]:
         if not raw_line:
             continue
         if raw_line.startswith("[[") and raw_line.endswith("]]"):
+            if strict:
+                _validate_balanced(raw_line)
             path = _parse_key_path(raw_line[2:-2])
             if not path:
+                if strict:
+                    raise ValueError(f"Invalid TOML array table header: {raw_line}")
                 continue
             parent = _ensure_table(root, path[:-1])
             arr = parent.setdefault(path[-1], [])
@@ -234,14 +280,24 @@ def loads(text: str) -> dict[str, Any]:
             current_table = entry
             continue
         if raw_line.startswith("[") and raw_line.endswith("]"):
+            if strict:
+                _validate_balanced(raw_line)
             path = _parse_key_path(raw_line[1:-1])
             if path:
                 current_table = _ensure_table(root, path)
+            elif strict:
+                raise ValueError(f"Invalid TOML table header: {raw_line}")
             continue
         kv = _split_top_level(raw_line, "=")
         if len(kv) < 2:
+            if strict:
+                raise ValueError(f"Malformed TOML line: {raw_line}")
             continue
         key_path = _parse_key_path(kv[0])
+        if not key_path:
+            if strict:
+                raise ValueError(f"Malformed TOML key in line: {raw_line}")
+            continue
         val_str = "=".join(kv[1:]).strip()
         # Handle simple multi-line arrays
         while (
@@ -253,13 +309,15 @@ def loads(text: str) -> dict[str, Any]:
             idx += 1
             if nxt_line:
                 val_str = f"{val_str} {nxt_line}"
+        if strict:
+            _validate_balanced(val_str)
         _assign_nested(current_table, key_path, _parse_value(val_str))
     return root
 
 
-def load_file(path: Path) -> dict[str, Any]:
+def load_file(path: Path, *, strict: bool = False) -> dict[str, Any]:
     """Read and parse a TOML file."""
-    return loads(path.read_text(encoding="utf-8"))
+    return loads(path.read_text(encoding="utf-8"), strict=strict)
 
 
 def format_toml_value(value: Any) -> str:

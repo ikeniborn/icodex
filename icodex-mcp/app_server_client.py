@@ -86,6 +86,7 @@ class TurnCollector:
     progress_steps: int = 0
     _explicit_commentary_messages: list[str] = field(default_factory=list)
     _final_answer_messages: list[str] = field(default_factory=list)
+    _agent_messages: list[tuple[str, str | None]] = field(default_factory=list)
     _non_commentary_messages: list[str] = field(default_factory=list)
     _after_last_non_agent_messages: list[str] = field(default_factory=list)
     _had_non_agent_after_agent: bool = False
@@ -111,7 +112,7 @@ class TurnCollector:
     @property
     def commentary(self) -> list[str]:
         if self._final_answer_messages:
-            return list(self._explicit_commentary_messages)
+            return [text for text, phase in self._agent_messages if phase != "final_answer"]
         if (
             self._non_commentary_messages
             and self._had_non_agent_after_agent
@@ -151,16 +152,18 @@ class TurnCollector:
             if phase is None and isinstance(item_id, str):
                 phase = self._item_phases.get(item_id)
             if isinstance(text, str) and text:
+                norm_phase = phase if isinstance(phase, str) else None
                 self.completed_agent_messages.append(text)
-                if phase == "commentary":
+                self._agent_messages.append((text, norm_phase))
+                if norm_phase == "commentary":
                     self._explicit_commentary_messages.append(text)
                 else:
                     self._non_commentary_messages.append(text)
                     self._after_last_non_agent_messages.append(text)
-                    if phase == "final_answer":
+                    if norm_phase == "final_answer":
                         self._final_answer_messages.append(text)
             return
-        if itype not in ("userMessage", "user_message", "reasoning"):
+        if itype not in ("userMessage", "user_message", "reasoning", "error"):
             if self._non_commentary_messages:
                 self._had_non_agent_after_agent = True
                 self._after_last_non_agent_messages.clear()
@@ -634,6 +637,13 @@ class AppServerPool:
             await proc.start()
             self._processes[key] = proc
             return proc
+
+    def has_active_thread(self, thread_id: str) -> bool:
+        """Return True if any pooled AppServerProcess currently has an active turn on thread_id."""
+        return any(
+            proc.is_alive and proc.has_active_collector(thread_id)
+            for proc in list(self._processes.values())
+        )
 
     def stats(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []

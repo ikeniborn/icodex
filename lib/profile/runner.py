@@ -607,6 +607,8 @@ def _app_server_launch(
     run_id: str,
     sequence: int,
     request_id: int,
+    *,
+    use_pii_base_url: bool = True,
 ) -> tuple[list[str], dict[str, str]]:
     environment = {
         key: value
@@ -621,7 +623,7 @@ def _app_server_launch(
         }
     )
     command = [str(config.binary)]
-    base_url = os.environ.get("ICODEX_APP_SERVER_OPENAI_BASE_URL")
+    base_url = os.environ.get("ICODEX_APP_SERVER_OPENAI_BASE_URL") if use_pii_base_url else None
     if base_url:
         command.extend(["-c", f'openai_base_url="{base_url}"'])
     command.append("app-server")
@@ -695,6 +697,12 @@ def _run_one(
     run: Mapping[str, object] | None = None,
 ) -> _TaskResult:
     state_root = routing_root(config.codex_home)
+    if config.model_override is not None and (
+        not config.model_override.strip() or "\x00" in config.model_override
+    ):
+        raise RunnerError("model override must be a non-empty string")
+    if config.effort_override is not None and TOPIC_RE.fullmatch(config.effort_override) is None:
+        raise RunnerError("reasoning effort override must be lowercase kebab-case")
     has_override = bool(config.model_override or config.effort_override or config.router_preset)
     preset_model: str | None = None
     preset_provider: str | None = None
@@ -711,7 +719,13 @@ def _run_one(
     model_list_required = cached is None
     expected_turn_request_id = 4 if model_list_required else 3
 
-    command, environment = _app_server_launch(config, run_id, sequence, expected_turn_request_id)
+    command, environment = _app_server_launch(
+        config,
+        run_id,
+        sequence,
+        expected_turn_request_id,
+        use_pii_base_url=not bool(preset_providers),
+    )
     with AppServerClient(command, config.target_root, env=environment) as client:
         client.request(
             "initialize",
