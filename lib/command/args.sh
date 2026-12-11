@@ -9,6 +9,7 @@ ICODEX_USE_PII_PROXY_FLAG=0
 ICODEX_PROFILE_TOPIC=""
 ICODEX_PROFILE_TASK=""
 ICODEX_ROUTER_PRESET=""
+ICODEX_MCP_ARGS=()
 
 parse_args() {
   while (( $# )); do
@@ -40,6 +41,11 @@ parse_args() {
         ICODEX_CMD="profile-orchestrate"
         ICODEX_PROFILE_TOPIC="$2"
         shift 2 ;;
+      --mcp-server)
+        ICODEX_CMD="mcp-server"
+        shift
+        ICODEX_MCP_ARGS=("$@")
+        break ;;
       --full-access) ICODEX_FULL_ACCESS=1; shift ;;
       --clear)    ICODEX_CMD="clear";   shift ;;
       --update)   ICODEX_CMD="update";  shift ;;
@@ -76,6 +82,10 @@ icodex flags:
                   Run one explicitly routed task through Codex App Server
   --orchestrate <topic>
                   Run routed tasks from local orchestration state
+  --mcp-server [mcp-flags...]
+                  Start local MCP server for harness/CLI access to icodex
+                  (stdio by default; supports --transport http, --max-sandbox,
+                  --default-context, --allowed-root; run --mcp-server --help)
   --full-access   Escalate sandbox to danger-full-access for this run (prints a warning)
   --clear         Remove the saved config file (.codex_config)
   --update        Update codex binary to latest, re-pin lockfile
