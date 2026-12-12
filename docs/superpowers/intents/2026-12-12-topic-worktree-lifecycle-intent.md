@@ -12,6 +12,13 @@ review:
 workflow:
   route: chain
   continuation: execute
+result_check:
+  verdict: needs_work
+  source: intent
+  intent_hash: a2e26bc0f83b8337
+  last_run: 2026-12-12
+  reviewed: true
+  docs_checked: true
 ---
 # Intent: topic-worktree-lifecycle
 

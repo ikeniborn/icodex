@@ -173,7 +173,7 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>
 ```json
 {
   "git": {
-    "branch_name": "fix/auth-email-validation",
+    "branch_name": "dev-auth-email-validation",
     "base_branch": "main",
     "commit_type": "fix",
     "commit_summary": "fix email validation regex to accept valid emails"
@@ -183,13 +183,13 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>
 
 **Branch naming:**
 ```
-<type>/<slug>
+dev-<topic>
 
 Examples:
-- feature/user-registration
-- fix/login-validation
-- refactor/cleanup-auth
-- docs/update-readme
+- dev-user-registration
+- dev-login-validation
+- dev-cleanup-auth
+- dev-update-readme
 ```
 
 ### Pre-commit Validation:

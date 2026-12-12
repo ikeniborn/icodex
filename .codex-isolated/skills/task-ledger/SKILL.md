@@ -78,6 +78,20 @@ Use this field layout within the section:
 Topic: example-topic. Route: direct. Lifecycle: in-progress.
 ```
 
+## Repository topic lifecycle
+
+After resolving the topic, apply the global Branch Workflow before repository work, including during spool recovery.
+Use `git-workflow` to create the isolated pair or verify an active pair.
+Record the base, target, branch and sibling path in Evidence.
+For a reopened merged topic, retain the history and record the fresh pair.
+
+1. When a PR/MR merges, run the topic cleanup in `git-workflow`.
+2. Before every closure, run its repository-wide cleanup even if the current topic has no PR/MR.
+3. Record the inspected scope, merge evidence, removals, retained items and reasons in Evidence and history.
+4. Preserve open and unmerged work. Record pending delivery while the topic awaits integration.
+5. If inspection fails or eligible cleanup remains unfinished, record recovery in TODO and retain `completion-pending`.
+6. Before setting `done`, verify the sweep and all existing closure gates.
+
 ## History segments and domain journal
 
 Keep complete task history in linked history segments. The task page `Changelog` is a small manifest that links to the first and bounded active segment; it does not repeat past events. Each segment has exactly `## Events` and `## Next`, carries up to 20 events, and names its successor or `none`. A new event rewrites only the bounded active segment. On replay, the parent traverses history segments, loads their durable event IDs, then appends only missing events. Closing a topic leaves every segment reachable from the task page and preserves its full history.
