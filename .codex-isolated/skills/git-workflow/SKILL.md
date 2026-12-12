@@ -1,6 +1,6 @@
 ---
 name: git-workflow
-description: Standardized git workflow with Conventional Commits. Use when creating a feature branch, staging commits, opening a PR, or when user says "commit", "create branch", "open PR", "fix commit message". Enforces commit prefix (feat/fix/docs/...), branch naming, PR template.
+description: Standardized git workflow with Conventional Commits. Use when starting, resuming, reopening or closing any repository topic, cleaning up merged work, creating a feature branch, staging commits, opening a PR, or when user says "commit", "create branch", "open PR", "fix commit message". Enforces commit prefix (feat/fix/docs/...), branch naming, PR template.
 user-invocable: false
 # version: 2.2.0
 # tags: git, commit, branch, conventional-commits, toon
@@ -37,9 +37,9 @@ Stop rule: unrelated dirty files, wrong branch, untracked secrets, missing valid
 git-workflow поддерживает 2 режима:
 
 **Mode 1: create-branch** (PHASE 1.5)
-- Input: branch_name from task_plan.git.branch_name
-- Actions: checkout base → pull → create branch → switch
-- Output: {branch, switched: true}
+- Input: verified root, topic and base from the task context
+- Actions: verify the base → create the sibling worktree → enter it
+- Output: {branch, worktree, base_tip, switched: true}
 
 **Mode 2: commit-and-push** (PHASE 5A)
 - Input: files, commit_message
@@ -53,12 +53,7 @@ git-workflow поддерживает 2 режима:
 
 ### Git Conventions
 
-**Branch Naming:**
-```
-@shared:GIT-CONVENTIONS.md#branch-naming-convention
-```
-
-Pattern: `{type}/{slug}` (e.g., `feature/add-user-auth`)
+**Branch Naming:** Use only `dev-<topic>` from the global Branch Workflow.
 
 **Commit Message Format:**
 ```
@@ -78,7 +73,6 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>
 
 **Full specification:** См. `@shared:GIT-CONVENTIONS.md` для:
 - Все commit types (feat, fix, refactor, etc.)
-- Branch naming rules и validation regex
 - Breaking changes format
 - 35+ reference примеров
 
@@ -99,14 +93,6 @@ git-workflow генерирует TOON для `validation_checks[]` когда >
 
 ## Git Commands
 
-### Create Branch
-
-```bash
-git checkout {base_branch}
-git pull origin {base_branch}
-git checkout -b {branch_name}
-```
-
 ### Commit
 
 ```bash
@@ -122,80 +108,106 @@ git push -u origin {branch_name}
 
 ---
 
-## Mode 1: Create Branch Only (PHASE 1.5)
+## Mode 1: Start or resume a topic
 
-### Usage
+Follow the global Branch Workflow before any topic work, including profile and intent creation.
+Override Superpowers consent prompts, in-place fallbacks, local merges and early cleanup.
+The parent performs all Git mutations.
 
-Called after structured-planning to create development branch before any code changes.
+1. Identify the primary checkout from the first entry of `git worktree list --porcelain`.
+   Set `root` to its absolute path. Never derive it from a linked checkout's basename.
+2. Resolve `topic` from the ledger. Verify the selected `base` and integration target against origin.
+   Use the remote default for a single base. Resolve competing long-lived bases with the user.
+3. For an active topic, match the ledger, worktree registration, expected path and symbolic HEAD.
+   Check that its PR/MR has not merged. Resume the matching pair without creating another one.
+4. For a merged topic, complete guarded cleanup first. Never reattach a retired pair.
+5. For a new or reopened topic, run this Bash block with exported `root`, `base` and `topic`.
+   Stop on collisions or errors. Never reset an existing branch or fall back to working in place.
 
-### Input Schema
-
-```json
-{
-  "branch_name": "dev/add-user-auth_20260126143022",
-  "base_branch": "main"
-}
+<!-- topic-start -->
+```bash
+set -euo pipefail
+[[ "$topic" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+branch="dev-$topic"
+path="$root-$branch"
+cd "$root"
+git check-ref-format "refs/heads/$base"
+remote=$(git ls-remote --heads origin "refs/heads/$branch")
+[[ -z "$remote" && ! -e "$path" && ! -L "$path" ]]
+git fetch origin "refs/heads/$base:refs/remotes/origin/$base"
+base_tip=$(git rev-parse --verify "refs/remotes/origin/$base^{commit}")
+git worktree add --no-track -b "$branch" "$path" "$base_tip"
+[[ "$(git -C "$path" symbolic-ref HEAD)" == "refs/heads/$branch" ]]
+[[ "$(git -C "$path" rev-parse HEAD)" == "$base_tip" ]]
+git worktree list --porcelain
 ```
 
-### Commands
+Set the working directory for every subsequent command to the verified sibling path.
+Return the branch, worktree path and base tip. Verify the pair again before staging or pushing.
+Keep the branch and worktree while the PR/MR is open. Integrate only through the approved PR/MR target.
+
+## Guarded cleanup
+
+After confirmed merge, inspect the topic pair. Before closing any topic, repeat for the whole repository.
+Take the union of these inventories, including local-only and remote-only names.
+Use the primary checkout for Git administration after leaving any worktree scheduled for removal.
 
 ```bash
-# 1. Switch to base branch
-git checkout {base_branch}
-
-# 2. Pull latest changes
-git pull origin {base_branch}
-
-# 3. Create and switch to new branch
-git checkout -b {branch_name}
-
-# 4. Verify current branch
-git branch --show-current
+git -C "$root" for-each-ref --format='%(refname) %(objectname)' 'refs/heads/dev-*'
+git -C "$root" ls-remote --heads origin 'refs/heads/dev-*'
+git -C "$root" worktree list --porcelain
 ```
 
-### Output Schema
+For each branch, check both sides independently. Never infer merge from a branch name, PR creation, closure or ancestry alone.
 
-```json
-{
-  "git_branch_result": {
-    "branch": "dev/add-user-auth_20260126143022",
-    "base_branch": "main",
-    "switched": true,
-    "timestamp": "2026-01-26T14:30:22Z"
-  }
-}
+1. Query the host for a merged PR/MR with the same source repository, exact source branch and intended target.
+   Verify the merged source commit against the candidate tip, including for squash and rebase merges.
+   Use the source SHA recorded at merge. Never substitute the merge result SHA.
+2. Exclude protected branches, the base, open requests and active topics, including a new generation of the same name.
+   Confirm that origin has one push destination matching the reviewed repository.
+   If evidence is unavailable, skip that candidate and report why. Continue checking other candidates.
+3. Confirm exclusive ownership before local removal. Preserve primary, active, dirty, locked, detached or ambiguous worktrees.
+   Check for ignored files and nested work before removal. Never force-remove or prune unrelated registrations.
+4. Only after these checks, export `request_state=merged`, the verified `branch`, full `merged_tip`, `root`, `base` and `side` (`local` or `origin`).
+   Run the following block once per eligible side from outside the retiring tree.
+   Use the exact reviewed tip for deletion. Never retry a failed lease with a newer tip.
+
+<!-- topic-retire -->
+```bash
+set -euo pipefail
+[[ "$request_state" == merged && "$branch" == dev-?* && "$branch" != "$base" ]]
+git check-ref-format "refs/heads/$branch"
+[[ "$merged_tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+cd "$root"
+ref="refs/heads/$branch"
+case "$side" in
+  origin)
+    destinations=$(git remote get-url --push --all origin)
+    [[ -n "$destinations" && "$destinations" != *$'\n'* ]]
+    git push --force-with-lease="$ref:$merged_tip" origin ":$ref"
+    ;;
+  local)
+    [[ "$(git show-ref --verify --hash "$ref")" == "$merged_tip" ]]
+    path=$(git for-each-ref --format='%(worktreepath)' "$ref")
+    if [[ -n "$path" ]]; then
+      [[ "$path" == "$root-$branch" && ! -L "$path" ]]
+      [[ "$(git -C "$path" symbolic-ref HEAD)" == "$ref" ]]
+      changes=$(git -C "$path" status --porcelain --ignored --untracked-files=all --ignore-submodules=none)
+      [[ -z "$changes" ]]
+      git worktree remove "$path"
+    fi
+    remaining=$(git for-each-ref --format='%(worktreepath)' "$ref")
+    [[ -z "$remaining" ]]
+    git update-ref --no-deref -d "$ref" "$merged_tip"
+    ;;
+  *) exit 1 ;;
+esac
 ```
 
-### Side Effects
-
-**After successful branch creation:**
-- ✅ All subsequent code changes happen on the new development branch
-- ✅ Base branch (main/master/test) remains clean until merge
-- ✅ Git HEAD points to new branch (`git branch --show-current` returns new branch name)
-- ✅ Local working directory is on new branch (ready for code execution in PHASE 3)
-
-**Implications:**
-- PHASE 3 (Execution) modifies files on development branch only
-- PHASE 5A (Commit & Push) commits to development branch, not base branch
-- Base branch is protected from unreviewed changes
-- PR creation (PHASE 5B) merges development branch → base branch
-
-### Error Handling
-
-**Branch already exists:**
-- Check if branch exists: `git rev-parse --verify {branch_name}`
-- If exists: Use unique suffix `_v2`, `_v3`, etc.
-- Example: `dev/add-user-auth_20260126143022_v2`
-
-**Base branch not found:**
-- Fail with error message
-- User must specify correct base branch in CORE REQUIREMENTS #1
-
-**Uncommitted changes:**
-- Fail with error message
-- User must commit or stash changes before creating new branch
-
----
+Refresh the inventories after cleanup. Verify each removal and record retained items with reasons.
+If a step fails, preserve remaining state. Reinspect the host and local state before resuming.
+If only the branch remains, retry that side after fresh verification. Never delete a replacement branch.
+Report incomplete inspection or failed eligible cleanup to `task-ledger` before closure.
 
 ## Mode 2: Commit & Push (PHASE 5A)
 
@@ -203,14 +215,14 @@ git branch --show-current
 
 Called after code execution and validation to commit and push changes.
 
-**Assumption:** Already on development branch (created in PHASE 1.5)
+Verify the Mode 1 worktree. Obtain publication approval before pushing or opening a PR/MR.
 
 ### Commands
 
 ```bash
 # Verify we're on the correct branch
 current_branch=$(git branch --show-current)
-if [[ "$current_branch" != "$expected_branch" ]]; then
+if [[ "$current_branch" != "$expected_branch" || "$(git rev-parse --show-toplevel)" != "$root-$expected_branch" ]]; then
   echo "ERROR: Expected branch $expected_branch, but on $current_branch"
   exit 1
 fi
@@ -228,7 +240,7 @@ git push -u origin {branch}
 {
   "git_result": {
     "mode": "commit-and-push",
-    "branch": "dev/add-calculate-total_20260126143022",
+    "branch": "dev-add-calculate-total",
     "commit_hash": "abc123def",
     "commit_message": "feat: add calculate_total method",
     "files_committed": ["service.py"],
@@ -254,7 +266,7 @@ git push -u origin {branch}
 
 **Fields:**
 - `mode` - Execution mode: "create-branch" (PHASE 1.5) or "commit-and-push" (PHASE 5A)
-- `branch` - Branch name (matches pattern from GIT-CONVENTIONS.md)
+- `branch` - Branch name (dev-<topic>)
 - `commit_hash` - Short commit SHA (only for mode: commit-and-push)
 - `commit_message` - Full commit message (Conventional Commits format, only for mode: commit-and-push)
 - `files_committed` - Array of file paths (only for mode: commit-and-push)
@@ -291,9 +303,9 @@ git push -u origin {branch}
 - tests/test_budget_service.py (created)
 
 GIT:
-- Branch: feature/add-calculate-total
+- Branch: dev-add-calculate-total
 - Commit: abc123def
-- Pushed: origin/feature/add-calculate-total
+- Pushed: origin/dev-add-calculate-total
 
 VALIDATION:
 - 5/5 checks passed (syntax, tests, lint, types, security)
@@ -308,7 +320,7 @@ VALIDATION:
 
 ```yaml
 NEVER:
-  - force push to main/master (use --force-with-lease only if needed)
+  - force push to main/master
   - commit secrets/credentials (.env, API keys, tokens)
   - use --no-verify (bypasses pre-commit hooks)
   - amend others' commits (only your own unpushed commits)
@@ -332,12 +344,7 @@ ALWAYS:
 
 **Workflow:**
 
-1. **Create branch:**
-```bash
-git checkout main
-git pull origin main
-git checkout -b feature/user-authentication
-```
+1. Start the topic with Mode 1. Verify the sibling worktree before editing.
 
 2. **Make changes:**
 - Create `app/api/auth.py` (login endpoint)
@@ -359,14 +366,14 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
 
 4. **Push:**
 ```bash
-git push -u origin feature/user-authentication
+git push -u origin dev-user-authentication
 ```
 
 **Output:**
 ```json
 {
   "git_result": {
-    "branch": "feature/user-authentication",
+    "branch": "dev-user-authentication",
     "commit_hash": "a1b2c3d",
     "commit_message": "feat(api): add user authentication endpoint",
     "files_committed": ["app/api/auth.py", "app/services/jwt_service.py", "tests/test_auth.py"],
@@ -384,12 +391,7 @@ git push -u origin feature/user-authentication
 
 **Workflow:**
 
-1. **Create hotfix branch:**
-```bash
-git checkout main
-git pull origin main
-git checkout -b fix/sql-injection-auth
-```
+1. Start the topic with Mode 1. Verify the sibling worktree before editing.
 
 2. **Fix issue:**
 - Edit `app/api/auth.py` (use parameterized query)
@@ -411,14 +413,14 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
 
 4. **Push immediately:**
 ```bash
-git push -u origin fix/sql-injection-auth
+git push -u origin dev-sql-injection-auth
 ```
 
 **Output:**
 ```json
 {
   "git_result": {
-    "branch": "fix/sql-injection-auth",
+    "branch": "dev-sql-injection-auth",
     "commit_hash": "d4e5f6g",
     "commit_message": "fix(security): prevent SQL injection in auth endpoint",
     "files_committed": ["app/api/auth.py"],
@@ -439,10 +441,7 @@ git push -u origin fix/sql-injection-auth
 
 **Workflow:**
 
-1. **Create refactor branch:**
-```bash
-git checkout -b refactor/extract-order-validator
-```
+1. Start the topic with Mode 1. Verify the sibling worktree before editing.
 
 2. **Make changes:**
 - Create `app/validators/order_validator.py` (new validator class)
@@ -466,14 +465,14 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
 
 4. **Push:**
 ```bash
-git push -u origin refactor/extract-order-validator
+git push -u origin dev-extract-order-validator
 ```
 
 **Output:**
 ```json
 {
   "git_result": {
-    "branch": "refactor/extract-order-validator",
+    "branch": "dev-extract-order-validator",
     "commit_hash": "h7i8j9k",
     "commit_message": "refactor: extract validation logic to OrderValidator class",
     "files_committed": [
@@ -496,10 +495,7 @@ git push -u origin refactor/extract-order-validator
 
 **Workflow:**
 
-1. **Create feature branch:**
-```bash
-git checkout -b feat/api-response-v2
-```
+1. Start the topic with Mode 1. Verify the sibling worktree before editing.
 
 2. **Make breaking changes:**
 - Modify `app/api/transactions.py` (nested response structure)
@@ -526,14 +522,14 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
 
 4. **Push:**
 ```bash
-git push -u origin feat/api-response-v2
+git push -u origin dev-api-response-v2
 ```
 
 **Output:**
 ```json
 {
   "git_result": {
-    "branch": "feat/api-response-v2",
+    "branch": "dev-api-response-v2",
     "commit_hash": "k0l1m2n",
     "commit_message": "feat(api)!: change transaction response format",
     "files_committed": ["app/api/transactions.py", "docs/API.md", "tests/test_api.py"],
@@ -552,10 +548,7 @@ git push -u origin feat/api-response-v2
 
 **Workflow:**
 
-1. **Create branch:**
-```bash
-git checkout -b feature/calculate-total
-```
+1. Start the topic with Mode 1. Verify the sibling worktree before editing.
 
 2. **Make changes:**
 - Add method to `app/services/budget_service.py`
@@ -584,14 +577,14 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
 
 4. **Push:**
 ```bash
-git push -u origin feature/calculate-total
+git push -u origin dev-calculate-total
 ```
 
 **Output (with TOON optimization):**
 ```json
 {
   "git_result": {
-    "branch": "feature/calculate-total",
+    "branch": "dev-calculate-total",
     "commit_hash": "n3o4p5q",
     "commit_message": "feat: add calculate_total method to BudgetService",
     "files_committed": ["app/services/budget_service.py", "tests/test_budget_service.py"],
@@ -622,10 +615,7 @@ git push -u origin feature/calculate-total
 
 **Workflow:**
 
-1. **Create docs branch:**
-```bash
-git checkout -b docs/api-endpoints
-```
+1. Start the topic with Mode 1. Verify the sibling worktree before editing.
 
 2. **Update documentation:**
 - Edit `docs/API.md` (add new endpoint documentation)
@@ -646,14 +636,14 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
 
 4. **Push:**
 ```bash
-git push -u origin docs/api-endpoints
+git push -u origin dev-api-endpoints
 ```
 
 **Output:**
 ```json
 {
   "git_result": {
-    "branch": "docs/api-endpoints",
+    "branch": "dev-api-endpoints",
     "commit_hash": "q6r7s8t",
     "commit_message": "docs: add API documentation for transaction endpoints",
     "files_committed": ["docs/API.md", "README.md"],
@@ -671,10 +661,7 @@ git push -u origin docs/api-endpoints
 
 **Workflow:**
 
-1. **Create perf branch:**
-```bash
-git checkout -b perf/optimize-queries
-```
+1. Start the topic with Mode 1. Verify the sibling worktree before editing.
 
 2. **Make optimizations:**
 - Modify `app/services/transaction_service.py` (add index hints)
@@ -698,14 +685,14 @@ Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>"
 
 4. **Push:**
 ```bash
-git push -u origin perf/optimize-queries
+git push -u origin dev-optimize-queries
 ```
 
 **Output:**
 ```json
 {
   "git_result": {
-    "branch": "perf/optimize-queries",
+    "branch": "dev-optimize-queries",
     "commit_hash": "t9u0v1w",
     "commit_message": "perf: optimize transaction query performance",
     "files_committed": [
@@ -730,7 +717,7 @@ git push -u origin perf/optimize-queries
 {
   "task_plan": {
     "git": {
-      "branch_name": "feature/transaction-filtering",
+      "branch_name": "dev-transaction-filtering",
       "commit_type": "feat",
       "commit_summary": "add transaction filtering endpoint"
     }
@@ -739,7 +726,7 @@ git push -u origin perf/optimize-queries
 ```
 
 git-workflow executes:
-1. Create branch from `git.branch_name`
+1. Verify `git.branch_name` against the Mode 1 topic worktree
 2. Generate commit message from `git.commit_type` + `git.commit_summary`
 3. Add co-author footer automatically
 

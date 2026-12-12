@@ -544,9 +544,12 @@ workflow artifacts the agent can control.**
 - If task storage or binding is unavailable, announce the topic and preserve the existing `completion-pending` recovery rules.
 - Do not use vague topics such as `fix`, `update`, `work`, `misc`, `phase1`, or `changes`.
 - Prefer topics that describe the task domain and intended outcome, not just the implementation step.
-- If a branch already exists, derive `<topic>` from the branch suffix unless it is vague.
+- Only for a verified active topic, derive `<topic>` from its existing `dev-<topic>` branch. Never inherit another topic from the current directory.
 - If controlled artifacts such as task-page slug, chain/LoEn topic, and branch name
   disagree, stop and normalize them to one `<topic>` before continuing.
+
+After ledger resolution or the documented outage fallback, apply [Branch Workflow](#branch-workflow) before any repository topic work.
+Create the worktree before writing a profile, intent, or other repository artifact.
 
 ## Workflow Route Selection
 
@@ -819,37 +822,25 @@ Test: every changed line must trace directly to the user's request.
 
 ## Branch Workflow
 
-**Do not commit to main. Develop on a branch. Merge back only via PR.**
+Apply this rule to every repository topic, including direct, chain, LoEn and read-only topics.
+Use the maintained `git-workflow` skill for startup, commits, PR/MR handling and cleanup.
+These rules override conflicting Superpowers options in `using-git-worktrees` and `finishing-a-development-branch`.
 
-- Never commit work directly to the main branch (`master` / `main` / `prod`), and never merge or push to it directly — close every branch through a PR into main.
-- **Branch naming is mandatory: `dev-<name>`, created from the selected up-to-date base branch (main by default).** Words inside `<name>` are joined with `-` (e.g. `dev-route-policy`). No exceptions.
-- **If the project has long-lived branches beyond `master` / `main` / `prod`** (e.g. `dev`, `develop`, `staging`, `release/*`), always ask first — which branch to base the new `dev-*` off, and which branch to open the PR against. Do not assume.
-- **When creating a `dev-*` branch, check existing local `dev-*` branches first.**
-  - **No existing `dev-*` branch** → do not offer or create a worktree; create the branch in the main worktree.
-  - **Another `dev-*` branch already exists** → ask first: create a worktree for the new branch now?
-    - **Yes** → create the branch in a sibling worktree at `../<project>-<branch>` and do all the work there.
-    - **No** → create the branch in place and keep working in the main worktree.
-- For parallel work on several tasks, create one git worktree per branch.
-- **Worktree naming is mandatory: `../<project>-<branch>`** — a sibling directory named with the project basename and the full branch name. Example: project `icodex`, branch `dev-route-policy` → sibling worktree `../icodex-dev-route-policy`.
-
-### Git Worktrees and VS Code
-
-When a `dev-*` task uses a worktree, create it atomically from the selected base branch in the mandatory sibling path. Open that folder directly in VS Code if needed; do not create linked worktrees inside the repository root.
-
-```bash
-base="<base-branch>"
-branch="dev-<topic>"
-root="$(git rev-parse --show-toplevel)"
-project="$(basename "$root")"
-parent="$(dirname "$root")"
-git fetch origin "$base"
-git worktree add -b "$branch" "$parent/$project-$branch" "origin/$base"
-code --new-window "$parent/$project-$branch"
-```
-
-If the branch already exists, attach it at the same path. Verify with `git worktree list --porcelain`. After creating its PR, remove the worktree through Git and run `git worktree prune`.
-
-Use **@skill:git-workflow** for commit messages and PR creation.
+1. For each new topic, automatically create a fresh `dev-<topic>` branch and sibling worktree without asking for confirmation.
+   Use `../<project>-<branch>` relative to the primary checkout, even for the first branch.
+   Use the updated remote base. If several long-lived branches exist, resolve the base and PR/MR target with the user.
+2. For an active topic, resume only its verified branch and worktree. Verify ownership, path and branch before working.
+   Run all topic edits, checks and commits there. Open that folder directly in VS Code when needed.
+   If isolation fails, stop. Never work in place, switch the primary checkout or reuse another topic's worktree.
+3. Integrate only through a pull request (PR) or merge request (MR) into the selected target.
+   Never commit, push or merge directly into the base. Never offer local integration.
+   Keep the pair through review. Preserve existing approval requirements for publication.
+4. After confirmed merge, run the guarded cleanup in `git-workflow` for the topic.
+   Remove its eligible worktree and merged local and `origin` branches.
+   When reopening a merged topic, create a new branch and worktree from the refreshed base, even for the same topic name.
+5. Before closing any topic, run repository-wide cleanup for every local and `origin` `dev-*` branch and associated worktree.
+   Include local-only and remote-only branches. Verify each tip independently against its merged PR/MR.
+   Preserve unverified tips and unsafe worktrees. Report removals, skips and failures through `task-ledger`.
 
 ## Execution
 

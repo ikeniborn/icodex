@@ -43,6 +43,18 @@ Research-only requests still require authorization before implementation. Eviden
 to the existing task page; execute retains the approved intent with Spec and Plan n/a.
 The authoritative rules are in `.codex-isolated/AGENTS.md`, under implementation readiness.
 
+### Repository topics
+
+The [global rules](.codex-isolated/AGENTS.md#branch-workflow) direct the agent to start each topic
+automatically in a sibling worktree at `../<project>-dev-<topic>`. Resume an active pair.
+After a merge, start a reopened topic from the updated base in a new pair.
+Use only PRs or MRs for integration. Keep the worktree throughout review.
+
+After merge, the agent follows the [cleanup procedure](.codex-isolated/skills/git-workflow/SKILL.md#guarded-cleanup).
+Before closure, it checks all local and origin `dev-*` branches and their worktrees.
+Deletion requires host confirmation for the exact merged source tip and target.
+The agent reports retained work and failed checks. These are agent instructions, with no background Git service.
+
 ### Verification economy
 
 Verification evidence is tied to relevant inputs and an exact code-state fingerprint,
