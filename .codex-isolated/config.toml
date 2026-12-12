@@ -339,3 +339,8 @@ status_line_use_colors = true
 
 [tui.model_availability_nux]
 "gpt-5.5" = 4
+
+[mcp_servers.iclaude]
+command = "/home/ikeniborn/.local/bin/iclaude-mcp"
+args = ["--mcp-server", "--router", "--allowed-root", "/home/ikeniborn/Documents/Project"]
+tool_timeout_sec = 180
