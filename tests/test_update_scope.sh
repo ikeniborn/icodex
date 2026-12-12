@@ -7,9 +7,10 @@ tmp="$(mktemp -d)"
 work="$tmp/repo"
 mkdir -p "$work/lib/plugin" "$work/lib/core" "$work/lib/command" "$work/lib/binary" \
   "$work/lib/config" "$work/lib/proxy" "$work/lib/symlink" "$work/lib/launcher" \
-  "$work/.codex-isolated/bin"
+  "$work/.codex-isolated/bin" "$work/icodex-mcp"
 
 cp "$ROOT/icodex.sh" "$work/icodex.sh"
+cp "$ROOT/icodex-mcp/mcp.sh" "$work/icodex-mcp/"
 cp -R "$ROOT/lib" "$work/"
 chmod +x "$work/icodex.sh"
 
