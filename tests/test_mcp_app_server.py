@@ -396,7 +396,11 @@ class TestMcpAppServerIntegration(unittest.IsolatedAsyncioTestCase):
         self.mock_runner.write_text(MOCK_RUNNER_SCRIPT, encoding="utf-8")
         self.mock_runner.chmod(0o755)
 
-        self.base_env = dict(os.environ)
+        # Only wire the iwiki servers explicitly configured by each test.
+        self.base_env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("ICODEX_IWIKI_", "IWIKI_"))
+        }
         self.base_env["ICODEX_TEST_GPU_TOKEN"] = "super-secret-gpu-token-value"
         self.base_env["ICODEX_CAVEMAN_MODE"] = "full"
 
