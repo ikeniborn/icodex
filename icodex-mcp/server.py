@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import math
 import os
 import secrets
 import signal
@@ -124,6 +125,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default sync timeout in seconds before auto-promoting to async job_id (default: 120).",
     )
     parser.add_argument(
+        "--max-wait-timeout",
+        type=float,
+        default=_env_float("ICODEX_MCP_MAX_WAIT_TIMEOUT", 150.0),
+        help="Maximum allowed per-call sync/wait timeout in seconds; higher values are soft-clamped (default: 150).",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=_env_float("ICODEX_MCP_HEARTBEAT_INTERVAL", 10.0),
+        help="Periodic MCP progress heartbeat interval in seconds during waits (default: 10; 0 disables).",
+    )
+    parser.add_argument(
         "--max-jobs",
         type=int,
         default=_env_int("ICODEX_MCP_MAX_JOBS", 32),
@@ -217,10 +230,21 @@ async def _run_server(args: argparse.Namespace) -> int:
         sys.stderr.write(f"[icodex-mcp] ERROR: {exc}\n")
         return 2
 
+    if not math.isfinite(args.default_timeout) or args.default_timeout <= 0:
+        sys.stderr.write("[icodex-mcp] ERROR: --default-timeout must be a positive finite number\n")
+        return 2
+    if not math.isfinite(args.max_wait_timeout) or args.max_wait_timeout <= 0:
+        sys.stderr.write("[icodex-mcp] ERROR: --max-wait-timeout must be a positive finite number\n")
+        return 2
+    if not math.isfinite(args.heartbeat_interval) or args.heartbeat_interval < 0:
+        sys.stderr.write("[icodex-mcp] ERROR: --heartbeat-interval must be a non-negative finite number\n")
+        return 2
+
     pool = AppServerPool(codex_bin, idle_ttl=args.idle_ttl)
     jobs = JobManager(
         max_jobs=args.max_jobs,
         max_concurrent_runs=args.max_concurrent_runs,
+        heartbeat_interval=args.heartbeat_interval,
     )
     ctx = RuntimeContext(
         icodex_root=icodex_root,
@@ -233,6 +257,7 @@ async def _run_server(args: argparse.Namespace) -> int:
         jobs=jobs,
         base_env=dict(os.environ),
         default_timeout=args.default_timeout,
+        max_wait_timeout=args.max_wait_timeout,
         transport=args.transport,
     )
     protocol = MCPProtocol(ctx)

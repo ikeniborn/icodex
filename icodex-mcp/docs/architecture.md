@@ -30,10 +30,12 @@ icodex-mcp/
 В `codex-cli 0.175+` отсутствует встроенная команда `codex mcp-server`, поэтому `icodex-mcp` реализует собственный слой управления поверх двух бэкендов:
 
 1. **Основной бэкенд (`backend="app-server"`, по умолчанию):**
-   - Пул `AppServerPool` (`icodex-mcp/app_server_client.py`) запускает один долгоживущий процесс `codex app-server --stdio` на каждую уникальную пару `(codex_home, openai_base_url)` и выгружает простаивающие процессы по `--idle-ttl` (600 с).
+   - Пул `AppServerPool` (`icodex-mcp/app_server_client.py`) запускает один долгоживущий процесс `codex app-server --stdio` на каждую уникальную пару `(codex_home, openai_base_url)` и выгружает простаивающие процессы по `--idle-ttl` (600 с). Выгрузка `evict_idle()` сериализована под per-key lock и защищает как активные turns (`active_turns > 0`), так и in-flight RPC-запросы (`_pending`), а `last_used` обновляется на каждом входящем сообщении.
+   - `AppServerProcess.is_alive` проверяет состояние `_reader_task` и флаг `_reader_failed` (исключая «зомби»-воркеры после ошибок чтения/oversized stdout-строк); при сбое чтения `close()` безопасно завершает дочерний процесс, пропуская `task is asyncio.current_task()` без самоожидания.
+   - `TurnCollector` поддерживает двойной `turn.id` (`root_turn_id`, `active_turn_id`, `accepted_turn_ids`) для `review/start` и `turn/steer`, O(1)-подсчёт `partial_text_length` с `collections.deque` и coalesced/throttled burst-дельты (~0.5 с, при мгновенной доставке milestone-событий), фолбэк текста из `exitedReviewMode.review` и ephemeral-safe reconciliation: немедленная финализация по `thread/closed`, а при `thread/status/changed` -> `idle`/`systemError`/`notLoaded` (после `active` или `turn/started`) запускается grace-таймер (2.5 с, отменяемый при штатном `turn/completed`), сверяющий статус через `thread/read(includeTurns=True)` с фолбэком на `includeTurns=False` при `-32600`.
    - Один процесс мультиплексирует параллельные запросы (проверено детерминированными пробами), сохраняет ~0 мс тёплого старта (~230 мс холодного) и принимает per-thread параметры `model`, `effort`, `modelProvider`, inline `config.model_providers` из `router.toml`, `config.mcp_servers.<id>.enabled = false` и per-thread политики одобрения MCP-инструментов (`default_tools_approval_mode`, `tools.<name>.approval_mode`) для `iwiki` (с учётом `sandbox`) и `framework-search`, не ослабляя глобальный `approvalPolicy="never"`.
    - Обеспечивает нативный `model/list`, `command/exec`, `review/start`, `thread/resume`, `thread/fork`, `thread/delete`, `turn/steer`, `turn/interrupt`, мультимодальный `turn/start.input` (`localImage`/`image`), разделение `commentary` и чистого `final_text` (+ `structured_output` при `output_schema`), и автоматическое пересоздание воркера при аварийном завершении процесса.
-   - Предотвращает гонки на одном треде: попытка запустить второй параллельный turn на активном `thread_id` отклоняется fail-closed с `thread_busy`, а устаревшие `_early_events` очищаются перед новым запуском.
+   - Предотвращает гонки на одном треде: `attach_collector()` атомарно отказывает в перезаписи активного коллектора (`thread_busy`), попытка запустить второй параллельный turn отклоняется fail-closed, а устаревшие `_early_events` очищаются перед новым запуском (включая `review/start`).
    - При отмене (`asyncio.CancelledError`) гарантированно завершает запущенный дочерний процесс и очищает ожидающие `Future` (перехват `BaseException`).
 
 2. **Опциональный fallback (`backend="exec"`):**
@@ -41,7 +43,7 @@ icodex-mcp/
    - Перед пользовательским `prompt` обязательно вставляется разделитель `--` (защита от инъекции CLI-флагов и подкоманд вроде `--dangerously-bypass-approvals-and-sandbox` или `review`), и корректно пробрасываются `writable_roots`, `network_access`, `developer_instructions` и `disable_nested_mcp`.
 
 3. **Wrapper-оркестрация (`icodex_run_task`, `icodex_orchestrate`):**
-   - Запускает `lib/profile/runner.py` (эквивалент `icodex --run-task <topic> <task-id>` и `icodex --orchestrate <topic>`) в изолированном проектном MCP-доме под управлением `JobManager`, с опциональными переопределениями `model`/`reasoning_effort`/`router_preset` и отменой всей группы процессов (`SIGTERM` -> `SIGKILL`).
+   - Запускает `lib/profile/runner.py` (эквивалент `icodex --run-task <topic> <task-id>` и `icodex --orchestrate <topic>`) в изолированном проектном MCP-доме под управлением `JobManager`, с опциональными переопределениями `model`/`reasoning_effort`/`router_preset`, opt-in прогрессом в `stderr` (`ICODEX_PROFILE_PROGRESS=1` без нарушения чистоты JSON на `stdout`) и отменой всей группы процессов (`SIGTERM` -> `SIGKILL`).
 
 ## Изоляция `stdout` (FD 3) и фоновых хелперов
 
@@ -70,7 +72,7 @@ exec 3>&1 1>&2
   - Минимальный `config.toml` с `apps = false`, `multi_agent = false`.
   - Отсутствуют 54 KB `AGENTS.md`, `hooks/`, плагины, скиллы и вложенные MCP-серверы (`--disable hooks --disable apps --disable plugins --disable multi_agent`).
 - **`project` (opt-in через `context_profile="project"` или `--default-context project`):** `$ICODEX_HOMES_DIR/_mcp/project/<name>-<hash>/`.
-  - Сериализован файловой блокировкой `fcntl.flock` (без гонок с живыми интерактивными сессиями `icodex`).
+  - Сериализован ограниченной по времени неблокирующей файловой блокировкой `fcntl.flock(..., LOCK_EX | LOCK_NB)` с таймаутом 15 с (`ICODEX_MCP_HOME_LOCK_TIMEOUT` -> `home_lock_timeout`), без гонок и вечных зависаний.
   - Синхронизирует `config.toml` из шаблона (сохраняя `[projects.*]` trust), подключает скиллы, плагины и проектный `AGENTS.md` с вырезанными секциями `caveman`.
   - Подключает `rules -> rules-no-prompt`, при наличии `ICODEX_IWIKI_*` регистрирует `[mcp_servers.iwiki-remote]` и/или `[mcp_servers.iwiki-local]` с `IWIKI_PROJECT_DIR=<project_root>`, и по умолчанию отключает вложенные MCP-серверы (`disable_nested_mcp=true`, с возможностью явно включить только `iwiki` через `enable_iwiki=true`).
   - **Никогда не создаёт `.iwiki.toml`** в целевом рабочем каталоге `cwd` (симлинкует только уже существующий `<project_root>/.iwiki.toml`).
@@ -79,11 +81,11 @@ exec 3>&1 1>&2
 
 Задачи с высоким уровнем размышления (`high`, `xhigh`, `max`), крупные ревью и `--orchestrate` могут выполняться дольше RPC-таймаута харнеса (обычно 60–300 с). `JobManager` (`icodex-mcp/jobs.py`) решает это без разрыва выполнения:
 
-1. При вызове `icodex_run`, `icodex_review`, `icodex_run_task` или `icodex_orchestrate` запускается фоновая задача в `JobManager`.
-2. Если `async_mode=false` (по умолчанию), сервер ждёт завершения до `timeout_seconds` (по умолчанию `120` с), попутно отправляя клиенту упорядоченные уведомления `notifications/progress` (если клиент передал `_meta.progressToken`).
+1. При вызове `icodex_run`, `icodex_review`, `icodex_run_task` или `icodex_orchestrate` запускается фоновая задача в `JobManager` (подготовка `git worktree` и `CODEX_HOME` выполняется уже внутри `_runner`, укладываясь в бюджет таймаута ожидания; фаза начинается с `queued` при ожидании слота семафора).
+2. Если `async_mode=false` (по умолчанию), сервер ждёт завершения до `timeout_seconds` (по умолчанию `120` с, с мягким ограничением по серверному потолку `--max-wait-timeout` / `ICODEX_MCP_MAX_WAIT_TIMEOUT`, по умолчанию `150` с; в ответах возвращаются `effective_timeout_seconds` и `timeout_clamped`). Во время ожидания сервер отправляет клиенту упорядоченные `notifications/progress` (включая периодический heartbeat раз в `--heartbeat-interval`, по умолчанию 10 с, не сбрасывающий `last_activity_at`) и throttled `notifications/message` (`info`) на переходах фаз.
 3. Если задача успела завершиться — возвращается финальный ответ синхронно.
-4. Если `timeout_seconds` истёк (или сразу задано `async_mode=true`) — задача **не убивается**; возвращается `status: "running"`, `job_id`, `thread_id` и накопленный `partial_text`.
-5. Дальше клиент управляет выполнением через `icodex_job_status`, `icodex_job_wait` (также со стримингом прогресса), корректирует активный App Server turn через `icodex_job_steer` (`turn/steer`) без его отмены или прерывает через `icodex_job_cancel` / MCP `notifications/cancelled` (`turn/interrupt` в `app-server` или завершение группы процессов для CLI-подпроцессов).
+4. Если `timeout_seconds` истёк (или сразу задано `async_mode=true`) — задача **не убивается**; возвращается `status: "running"`, `job_id`, `thread_id`, `partial_text` и аддитивная телеметрия активности (`phase`, `thread_status`, `progress_count`, `last_activity_at`, `seconds_since_last_activity`, `last_progress_message`, `active_item`, `activity_summary`, `recent_activity` <= 10, `worker_alive`, `effective_timeout_seconds`, `timeout_clamped`).
+5. Дальше клиент управляет выполнением через `icodex_job_status`, `icodex_job_wait` (также со стримингом прогресса, heartbeat и мягким ограничением `--max-wait-timeout`), корректирует активный turn `icodex_run` через `icodex_job_steer` (`turn/steer`; для `icodex_review` детерминированно возвращается `job_not_steerable`) или прерывает через `icodex_job_cancel` / MCP `notifications/cancelled` (`turn/interrupt` по актуальному `active_turn_id`, `command/exec/terminate` для `icodex_exec_command`, либо завершение группы процессов для CLI-подпроцессов).
 
 ## Совместимость с Python 3.10
 

@@ -107,6 +107,8 @@ ICODEX_MCP_AUTH_TOKEN="$(openssl rand -hex 24)" \
       "args": [
         "--mcp-server",
         "--max-sandbox", "workspace-write",
+        "--default-timeout", "60",
+        "--max-wait-timeout", "150",
         "--allowed-root", "/home/<user>/Documents"
       ],
       "timeoutSeconds": 180
@@ -115,7 +117,7 @@ ICODEX_MCP_AUTH_TOKEN="$(openssl rand -hex 24)" \
 }
 ```
 
-> Значение `timeoutSeconds: 180` намеренно больше `--default-timeout 120`: долгие задачи успевают штатно перевестись в `status: "running"` с `job_id` раньше, чем сработает RPC-таймаут харнеса.
+> Значение `timeoutSeconds: 180` намеренно больше серверного потолка `--max-wait-timeout 150` (и `--default-timeout 60`): даже если клиент передаст завышенный `timeout_seconds`, сервер мягко ограничит ожидание (`timeout_clamped: true`, `effective_timeout_seconds: 150`) и штатно переведёт задачу в `status: "running"` с `job_id` до срабатывания RPC-таймаута харнеса. Во время ожидания сервер отправляет периодические heartbeat `notifications/progress` (раз в `--heartbeat-interval`, по умолчанию 10 с).
 
 ### Claude Code
 
@@ -195,10 +197,15 @@ args = ["--mcp-server", "--max-sandbox", "workspace-write", "--allowed-root", "/
 | `--allowed-root` | `ICODEX_MCP_ALLOWED_ROOTS` | без ограничений | Разрешённые корневые каталоги для `cwd` и `writable_roots` (флаг повторяемый; в env через `:`) |
 | `--max-depth` | `ICODEX_MCP_MAX_DEPTH` | `2` | Макс. глубина вложенного вызова MCP (`ICODEX_MCP_DEPTH`) |
 | `--default-timeout` | `ICODEX_MCP_DEFAULT_TIMEOUT` | `120` | Таймаут синхронного ожидания в секундах до авто-перевода в `job_id` |
+| `--max-wait-timeout` | `ICODEX_MCP_MAX_WAIT_TIMEOUT` | `150` | Верхний потолок `timeout_seconds` / `timeout_ms` на вызов (мягкое ограничение с `timeout_clamped: true`) |
+| `--heartbeat-interval` | `ICODEX_MCP_HEARTBEAT_INTERVAL` | `10` | Интервал периодических heartbeat `notifications/progress` во время ожидания (`0` отключает) |
 | `--max-jobs` | `ICODEX_MCP_MAX_JOBS` | `32` | Максимум хранимых джобов в памяти |
 | `--max-concurrent-runs` | `ICODEX_MCP_MAX_CONCURRENT_RUNS` | `4` | Максимум одновременных активных выполнений |
 | `--idle-ttl` | `ICODEX_MCP_IDLE_TTL` | `600` | Время простоя в секундах до выгрузки неиспользуемого `codex app-server` |
 | `--codex-bin` | `ICODEX_BIN` | `.codex-isolated/bin/codex` | Явный путь к бинарю Codex |
+| — | `ICODEX_MCP_HOME_LOCK_TIMEOUT` | `15` | Лимит ожидания файловой блокировки `CODEX_HOME` в секундах (`home_lock_timeout`) |
+| — | `ICODEX_MCP_DEBUG_PROTOCOL` | `0` | При `1` пишет диагностические метаданные протокола в `stderr` (без секретов и без вывода в `stdout`) |
+| — | `ICODEX_PROFILE_PROGRESS` | `0` | При `1` включает однострочный прогресс в `stderr` у `lib/profile/runner.py` и `app_server.py` (автоматически задаётся MCP-сервером) |
 
 ---
 
@@ -228,5 +235,6 @@ bash tests/test_mcp_live_smoke.sh
 - **`sandbox_ceiling_exceeded`:** клиент запросил `sandbox` выше серверного `--max-sandbox` (например, `danger-full-access` при дефолтном потолке `workspace-write`). Понизьте `sandbox` в вызове или явно поднимите `--max-sandbox` при запуске сервера.
 - **`allowed_root_violation`:** переданный `cwd` или `writable_roots` (после разрешения симлинков) выходит за пределы `--allowed-root`. Добавьте нужный каталог дополнительным `--allowed-root`.
 - **`thread_busy`:** на указанный `thread_id` уже выполняется активный turn. Дождитесь его через `icodex_job_wait`, отмените через `icodex_job_cancel` или ответвите параллельную ветку через `fork_from_thread_id`.
+- **`home_lock_timeout`:** не удалось захватить файловую блокировку `CODEX_HOME` за 15 с (`ICODEX_MCP_HOME_LOCK_TIMEOUT`). Проверьте, не завис ли другой процесс, удерживающий `.codex-homes/_mcp/.../.lock`.
 - **`ready: false` у `router_preset`:** не задан ключ из `missing_env_keys` в `.codex_config` или окружении.
 - **Ошибки `bwrap` при переопределении `ICODEX_HOMES_DIR`:** не указывайте каталог внутри `/tmp` — Linux `bwrap` не может запускать `codex-linux-sandbox` из `/tmp`, и сервер принудительно отклоняет `CODEX_HOME` под `/tmp`.

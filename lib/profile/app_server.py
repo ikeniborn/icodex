@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -13,6 +15,52 @@ from typing import TextIO
 
 class AppServerError(Exception):
     pass
+
+
+def format_progress_notification(method: str, params: dict[str, object]) -> str | None:
+    """Return a compact single-line milestone description for opt-in stderr progress, or None."""
+    if method == "turn/started":
+        turn = params.get("turn")
+        tid = turn.get("id") if isinstance(turn, dict) else params.get("turnId")
+        return f"phase=running event=turn_started turn_id={tid or ''}".strip()
+    if method == "item/started":
+        item = params.get("item")
+        itype = item.get("type", "unknown") if isinstance(item, dict) else "unknown"
+        return f"event=item_started item_type={itype}"
+    if method == "item/completed":
+        item = params.get("item")
+        itype = item.get("type", "unknown") if isinstance(item, dict) else "unknown"
+        return f"event=item_completed item_type={itype}"
+    if method == "thread/status/changed":
+        raw_status = params.get("status")
+        status_val = (
+            raw_status.get("type")
+            if isinstance(raw_status, dict)
+            else raw_status
+        )
+        if isinstance(status_val, str) and status_val:
+            return f"event=thread_status status={status_val}"
+        return None
+    if method == "turn/plan/updated":
+        plan = params.get("plan")
+        steps = len(plan) if isinstance(plan, list) else 0
+        return f"event=plan_updated steps={steps}"
+    if method == "item/mcpToolCall/progress":
+        msg = str(params.get("message") or "").replace("\n", " ").strip()[:120]
+        return f"event=mcp_tool_progress message={msg}" if msg else "event=mcp_tool_progress"
+    if method == "error":
+        err = params.get("error")
+        detail = (
+            str(err.get("message") or err)
+            if isinstance(err, dict)
+            else str(err or params.get("message") or "error")
+        ).replace("\n", " ").strip()[:120]
+        return f"event=error detail={detail}"
+    if method == "turn/completed":
+        turn = params.get("turn")
+        status = turn.get("status", "completed") if isinstance(turn, dict) else "completed"
+        return f"phase={status} event=turn_completed"
+    return None
 
 
 class AppServerClient:
@@ -158,10 +206,16 @@ class AppServerClient:
                 )
             raise AppServerError("App Server response has an invalid shape")
 
-    def wait_for_turn(self, turn_id: str) -> dict[str, object]:
+    def wait_for_turn(
+        self,
+        turn_id: str,
+        *,
+        on_notification: Callable[[str, dict[str, object]], None] | None = None,
+    ) -> dict[str, object]:
         """Consume validated notifications until the requested turn is terminal."""
         if not isinstance(turn_id, str) or not turn_id:
             raise AppServerError("turn ID must be a non-empty string")
+        emit_stderr = on_notification is None and os.environ.get("ICODEX_PROFILE_PROGRESS") == "1"
         while True:
             message = self._read_message()
             if "id" in message:
@@ -170,6 +224,13 @@ class AppServerClient:
                     continue
                 raise AppServerError("unexpected App Server response while waiting for a turn")
             method, params = self._validate_notification(message)
+            if on_notification is not None:
+                on_notification(method, params)
+            elif emit_stderr:
+                formatted = format_progress_notification(method, params)
+                if formatted:
+                    sys.stderr.write(f"[icodex-profile] {formatted}\n")
+                    sys.stderr.flush()
             if method != "turn/completed":
                 continue
             turn = params.get("turn")
