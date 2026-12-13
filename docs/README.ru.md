@@ -31,7 +31,12 @@ Superpowers сама по себе не выбирает полную цепоч
 - Перед выбором маршрута выполняется ограниченный анализ запроса, docs, затронутого кода и тестов; нехватка данных сама по себе не выбирает `chain`.
 - `direct` выполняет ограниченную задачу или диагностику без формальных intent/spec/plan.
 - `chain` начинается с `fix-intent -> check-chain intent`. После intent-scoped анализа `execute` выбирается по умолчанию; для `full` одновременно нужны категория design-risk и явно названное нерешённое design decision. Обе ветки завершаются через `check-chain result` с intent или plan как source.
-- Явно запрошенный существующий процесс LoEn использует навыки `loen:loop-*` и артефакты в `docs/loen/<topic>/`; активный LoEn loop сам по себе не требует `fix-intent`, `superpowers:*` или `$check-chain`, если пользователь явно не выбирает chain для отдельного не-LoEn изменения.
+- По явному запросу `loop-start` открывает нужную процедуру LoEn и артефакты в `docs/loen/<topic>/`; активный LoEn loop сам по себе не требует `fix-intent`, `superpowers:*` или `$check-chain`, если пользователь явно не выбирает chain для отдельного не-LoEn изменения.
+
+Глобальная загрузка Superpowers и LoEn отключена. Десять навыков Superpowers
+доступны по отдельности. Планирование доступно в `chain/full`. При завершении
+цепочки `git-workflow` сверяет результат с актуальным intent или планом.
+При повторном запуске активный цикл возобновляет проверки без выполнения этапа.
 
 ### Экономная верификация
 
@@ -459,8 +464,8 @@ icodex **безопасен по умолчанию**: каждый запуск
 к работе офлайн, как только бинарь на месте:
 
 - **Закоммичено** — курируемый шаблон конфига Codex под `.codex-isolated/`: `AGENTS.md`,
-  `AGENTS.override.md`, **`config.toml`**, `rules/default.rules` и предустановленный
-  **плагин Superpowers** — его скиллы (`.codex-isolated/skills/`, кроме управляемых codex
+  `AGENTS.override.md`, **`config.toml`**, `rules/default.rules` и отдельные
+  навыки Superpowers (`.codex-isolated/skills/`, кроме управляемых codex
   `.system/`) и кеш плагина (`.codex-isolated/plugins/cache/*/superpowers/…`). У клона есть
   полный фреймворк скиллов **без установки плагина** — на `--install` качается только бинарь.
 - **В git-ignore** — скачанный бинарь (`.codex-isolated/bin/`), секреты

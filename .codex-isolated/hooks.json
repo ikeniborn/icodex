@@ -11,6 +11,16 @@
             "statusMessage": "Checking GWT context ordering"
           }
         ]
+      },
+      {
+        "matcher": "Bash|Read|Grep|Glob|apply_patch|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CODEX_HOME/hooks/loen-dispatch.py\"",
+            "timeout": 30
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -22,6 +32,27 @@
             "command": "python3 \"$CODEX_HOME/hooks/gwt-gate.py\" --post",
             "timeout": 30,
             "statusMessage": "Recording GWT context ordering"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|apply_patch|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CODEX_HOME/hooks/loen-dispatch.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CODEX_HOME/hooks/loen-dispatch.py\"",
+            "timeout": 30
           }
         ]
       }

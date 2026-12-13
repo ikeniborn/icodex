@@ -160,7 +160,7 @@ if [[ -f "$FI" ]]; then
   assert_contains "fix-intent defers future context paths" "$body" 'future spec or plan paths until those files exist'
   assert_not_contains "existing intent does not force brainstorming" "$body" 'Skip → go to brainstorm'
   assert_not_contains "small known work does not force IDD" "$body" 'Run IDD anyway'
-  assert_before "fix-intent chooses continuation before brainstorming" "$body" 'Recommend `execute` or `full`' 'Run superpowers:brainstorming'
+  assert_before "fix-intent chooses continuation before brainstorming" "$body" 'Recommend `execute` or `full`' 'Run brainstorming.'
   assert_exit "fix-intent frontmatter parses" 0 parse_frontmatter "$FI"
 fi
 

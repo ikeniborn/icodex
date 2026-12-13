@@ -34,22 +34,25 @@ state in repository files instead of chat history.
 
 ## Runtime Enablement in icodex
 
-icodex wires LoEn into each isolated Codex home during normal launch. Install and
-update commands stay binary-only and do not configure LoEn.
+Use the local `loop-start` skill for an explicit start or a named procedure.
+The harness resolves native names such as `loen:loop-run` from the bundled resources.
+It leaves global plugin registration disabled. Preserve the existing approval checkpoints.
 
-Control runtime behavior with `ICODEX_LOEN_MODE`:
+With no active topic, ordinary sessions skip native handlers. On restart, icodex checks
+the worktree's current policy. It never advances a stage automatically.
+Set `ICODEX_LOEN_MODE` to select the level for an active loop.
 
 | Mode | Behavior |
 |---|---|
-| `off` | Disable LoEn wiring and hooks. |
-| `advisory` | Enable skills and non-blocking hook nudges for active LoEn topics. |
-| `enforce` | Block active-topic stage-order violations, protected paths, and missing evidence. |
-| `strict` | Add active-topic role, tool, shell/network, and worker/verifier separation checks. |
+| Unset or `advisory` | Report violations without enforcing them. |
+| `off` | Refuse a conflicting start or active loop. |
+| `enforce` | Block stage, scope and evidence violations. |
+| `strict` | Also require role and verifier separation checks. |
 
-Unset mode defaults to `off`, so LoEn lifecycle hooks do not run unless you opt in.
-When enabled, hook policy is topic-bound: the active topic comes from `LOEN_TOPIC`,
-paths under `docs/loen/<topic>/`, or `docs/loen/current`. Ordinary work outside an
-active topic is not blocked just because the launch mode is `enforce` or `strict`.
+If selection is ambiguous, review the current pointer and topic policies before retrying.
+Keep history intact. Collect evidence before closing the topic.
+A refused final check leaves protection pending. Restore missing evidence or correct
+the loop state before retrying Stop. Never clear pending records to bypass a check.
 
 Example:
 

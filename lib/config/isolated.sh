@@ -186,7 +186,10 @@ setup_codex_home() {
   _link_shared hooks
   _link_shared hooks.json
   _link_shared auth.json
-  _link_shared skills      # user skills → runtime (variant A: whole-dir symlink)
+  # Preserve the per-home skill directory for managed link migration.
+  if [[ ! -e "$ICODEX_HOME_DIR/skills" && ! -L "$ICODEX_HOME_DIR/skills" ]]; then
+    _link_shared skills
+  fi
   _link_shared rules       # codex execution-policy → runtime
   _link_shared agents      # custom subagents → runtime
   [[ -f "$ICODEX_HOME_DIR/config.toml" ]] \

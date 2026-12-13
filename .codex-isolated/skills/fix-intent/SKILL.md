@@ -1,25 +1,16 @@
 ---
 name: fix-intent
-description: 'Use BEFORE superpowers:brainstorming for any non-trivial work (new module, CLI flag, API change, arch decision). Triggers on "/fix-intent", "/idd", "capture intent", "intent doc". If brainstorming would start on non-trivial work without an approved intent doc in docs/superpowers/intents/, run IDD first. Brainstorm proceeds only when intent Status: approved.'
+description: Capture and validate an intent after the user accepts chain. Select the continuation after validation.
 ---
 
 # IDD — Intent-Driven Design
 
 ## Overview
 
-IDD captures *why* before *how*. Run before `superpowers:brainstorming` to anchor the spec to real objectives — preventing specs that are precisely wrong (right HOW, wrong WHAT/WHY).
-
-IDD owns WHY / WHAT / Outcomes / Constraints. Brainstorm owns HOW (architecture, components, error handling, tests). Once an intent doc is approved, brainstorm treats the IDD answers as fixed inputs and does not re-ask them.
-
-## When to use / When not to use
-
-| Trigger | Action |
-|---------|--------|
-| New module / new CLI flag / API change / arch decision | Run IDD |
-| Hotfix / typo / formatting change | Skip |
-| Intent doc already exists in `docs/superpowers/intents/` | Validate its current review state, then honor or obtain its `execute|full` continuation |
-| Bounded work with no durable intent decision | Use the project workflow classifier; `direct` may skip IDD |
-| A durable intent decision is needed, even when implementation is familiar | Run IDD, then choose `execute|full` from evidence |
+Read [the chain procedure](references/task-modes.md) after chain acceptance.
+Capture the objective, outcomes, constraints and approval boundaries before selecting a continuation.
+For an existing intent, verify its current review and resume the accepted continuation.
+Never infer full from the existence of an intent.
 
 ## Process
 
@@ -147,6 +138,8 @@ until the user has explicitly approved the checked intent and this manifest.
    → update the draft topic profile when its context or routing selection changes →
    present the checked summary again → repeat.
 5. On approval, set `Status: approved` and set the topic profile `status: approved`.
+   Recheck the approved body with `$check-chain intent` before handoff.
+   If only the status changed, reuse the approval.
    Recommend `execute` or `full` from the checked
    intent and repository evidence:
    - `execute` when implementation and verification are bounded and no unresolved
@@ -207,7 +200,7 @@ implementation skills. Finish with $check-chain result <path>.
 
 ```text
 Intent doc approved at <path> (Status: approved).
-Run superpowers:brainstorming. It MUST read this intent doc first and
+Run brainstorming. It MUST read this intent doc first and
 treat Objective, Desired Outcomes, Health Metrics, and Hard Constraints
 as FIXED inputs — do NOT re-ask Q1–Q5.
 Carry Desired Outcomes + "Done when" verbatim into the design doc as an

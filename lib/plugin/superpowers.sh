@@ -119,48 +119,50 @@ _ensure_superpowers_marketplace_root() { # <cache_dir> <mkt>
   printf '%s\n' "$root"
 }
 
-_ensure_symlink_target() { # <link> <target> <label>
-  local link="$1" target="$2" label="$3"
-  if [[ -L "$link" ]]; then
-    if [[ "$(readlink "$link")" == "$target" ]]; then
-      return 0
-    fi
-    rm -f "$link"
-  elif [[ -e "$link" ]]; then
-    log_warn "$label exists and is not a symlink; leaving it unchanged: $link"
-    return 0
-  fi
-  ln -s "$target" "$link"
-}
-
-_ensure_superpowers_skills_root() {
-  local root="$ICODEX_HOME_DIR/skills" shared="$ICODEX_SHARED_DIR/skills" entry name old_dotglob old_nullglob
+_ensure_superpowers_skill_links() {
+  local root="$ICODEX_HOME_DIR/skills" shared="$ICODEX_SHARED_DIR/skills"
+  local cache="$1" link name target generation entry
+  local legacy="$ICODEX_SHARED_DIR/plugins/cache/openai-curated/superpowers"
   if [[ -L "$root" ]]; then
-    rm -f "$root"
+    if [[ "$(readlink "$root")" != "$shared" ]]; then
+      log_error "skill directory collision: $root"
+      return 1
+    fi
+    rm -f "$root" || return 1
   fi
-  mkdir -p "$root"
+  mkdir -p "$root" || return 1
 
-  [[ "$root" == "$shared" || ! -d "$shared" ]] && return 0
-
-  old_dotglob="$(shopt -p dotglob || true)"
-  old_nullglob="$(shopt -p nullglob || true)"
-  shopt -s nullglob dotglob
-  for entry in "$shared"/*; do
-    name="$(basename "$entry")"
-    _ensure_symlink_target "$root/$name" "$entry" "shared skill"
+  # Previous versions linked every skill from a pinned cache. Only unlink
+  # matching names from this installation's current or known old generations.
+  for link in "$root"/*; do
+    [[ -L "$link" ]] || continue
+    name="${link##*/}"
+    target="$(readlink "$link")"
+    generation="${target%/skills/"$name"}"
+    [[ "$generation" != "$target" ]] || continue
+    if [[ "$generation" == "$cache" || "$generation" == "$ICODEX_SHARED_DIR/plugins/cache/superpowers-dev/superpowers/6.0.3" ]]; then
+      rm -f "$link" || return 1
+    elif [[ "$generation" == "$legacy/${generation##*/}" ]]; then
+      case "${generation##*/}" in
+        11c74d6b|1e285826|2f1a8948|3fdeeb49|bd2122cb|d6169bef)
+          rm -f "$link" || return 1 ;;
+      esac
+    fi
   done
-  eval "$old_dotglob"
-  eval "$old_nullglob"
-}
 
-_ensure_superpowers_skill_links() { # <cache_dir>
-  local cache="$1" root skill name
-  root="$ICODEX_HOME_DIR/skills"
-  _ensure_superpowers_skills_root
-  for skill in "$cache"/skills/*/; do
-    [[ -f "$skill/SKILL.md" ]] || continue
-    name="$(basename "${skill%/}")"
-    _ensure_symlink_target "$root/$name" "${skill%/}" "superpowers skill"
+  [[ "$root" != "$shared" && -d "$shared" ]] || return 0
+  for entry in "$shared"/* "$shared"/.[!.]*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    link="$root/${entry##*/}"
+    if [[ -L "$link" && "$(readlink "$link")" == "$entry" ]]; then
+      continue
+    fi
+    if [[ -e "$link" || -L "$link" ]]; then
+      [[ "${entry##*/}" != .system ]] || continue
+      log_error "skill collision: $link"
+      return 1
+    fi
+    ln -s "$entry" "$link" || return 1
   done
 }
 
@@ -264,6 +266,7 @@ target_plugin = ("plugins", "superpowers@" + marketplace)
 marketplace_tables = []
 superpowers_plugins = []
 source_lines = []
+enabled_lines = []
 current = None
 multiline = None
 invalid_header = False
@@ -290,6 +293,8 @@ for index, line in enumerate(lines):
         continue
     if current == target_marketplace and re.match(r"^\s*source\s*=", line):
         source_lines.append(index)
+    if current == target_plugin and re.match(r"""^\s*(?:enabled|"enabled"|'enabled')\s*=""", line):
+        enabled_lines.append(index)
 
 def line_ending(line):
     return "\r\n" if line.endswith("\r\n") else "\n"
@@ -318,7 +323,7 @@ if mode == "migrate":
 
 marketplace_headers = [i for i, name in marketplace_tables if name == marketplace]
 plugin_headers = [("plugins", "superpowers@" + name) for _, name in superpowers_plugins]
-if invalid_header or multiline is not None or len(marketplace_headers) != 1 or plugin_headers != [target_plugin] or len(source_lines) != 1:
+if invalid_header or multiline is not None or len(marketplace_headers) != 1 or plugin_headers != [target_plugin] or len(source_lines) != 1 or len(enabled_lines) > 1:
     raise SystemExit(1)
 
 if mode == "validate":
@@ -327,6 +332,11 @@ if mode != "rewrite" or source is None:
     raise SystemExit(1)
 ending = "\r\n" if lines[source_lines[0]].endswith("\r\n") else "\n"
 lines[source_lines[0]] = "source = " + json.dumps(source) + ending
+if enabled_lines:
+    index = enabled_lines[0]
+    lines[index] = re.sub(r"(=\s*)true\b", r"\1false", lines[index], count=1)
+else:
+    lines.insert(superpowers_plugins[0][0] + 1, "enabled = false" + ending)
 sys.stdout.write("".join(lines))
 PY
 }
@@ -380,6 +390,6 @@ ensure_superpowers_wiring() {
     fi
   }
   marketplace="$(_ensure_superpowers_marketplace_root "$cache" "$mkt")"
-  _ensure_superpowers_skill_links "$cache"
+  _ensure_superpowers_skill_links "$cache" || return 1
   _rewrite_marketplace_source "$config" "$mkt" "$marketplace"
 }

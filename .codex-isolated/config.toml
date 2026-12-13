@@ -63,7 +63,7 @@ source_type = "local"
 source = "/home/ikeniborn/Documents/Project/icodex/.codex-isolated/tmp/marketplaces/superpowers-dev"
 
 [plugins."superpowers@superpowers-dev"]
-enabled = true
+enabled = false
 
 [features]
 # Agent collaboration: spawn_agent, send_input, resume_agent, wait_agent,
@@ -217,8 +217,7 @@ enabled = false
 # Non-inherit search policy rejects competing registrations and search overrides.
 
 # --- Plugins and skills are separate from App tool schemas ---
-# The enabled Superpowers plugin table is above; set its enabled=false to disable
-# that local-marketplace plugin. The launcher manages LoEn wiring separately.
+# The launcher exposes selected skills and keeps global Superpowers disabled.
 # Disabling a local plugin does not universally disable connected-App tools.
 # To filter a plugin-provided MCP server, use its actual installed plugin/server:
 #

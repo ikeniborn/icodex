@@ -164,6 +164,13 @@ shipped_agents="$(sed -n '/^<!-- icodex:base:start -->$/,/^<!-- icodex:base:end 
 assert_eq "shipped policy reaches existing home" "$(cat "$ROOT/.codex-isolated/AGENTS.md")" "$shipped_agents"
 assert_contains "shipped policy preserves local region" "$(cat "$ICODEX_HOME_DIR/AGENTS.md")" "CAVEMAN"
 
+# The wiring step migrates links in this directory after home setup.
+rm "$ICODEX_HOME_DIR/skills"
+mkdir "$ICODEX_HOME_DIR/skills"
+echo personal > "$ICODEX_HOME_DIR/skills/custom"
+setup_codex_home
+assert_eq "existing home skills survive setup" "personal" "$(cat "$ICODEX_HOME_DIR/skills/custom")"
+
 # setup_shared_dirs makes the shared bin dir
 setup_shared_dirs
 assert_exit "shared bin dir" 0 test -d "$ICODEX_SHARED_DIR/bin"

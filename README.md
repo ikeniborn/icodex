@@ -16,23 +16,23 @@ spec discussion and approval gates. The reference lives under
 `.codex-isolated/skills/fix-intent/references/full-interface-design.md`; `direct` and
 `chain/execute` do not use it. Its incremental benefit remains under evaluation.
 
-IDD->SDD/Superpowers and LoEn are separate workflow systems. Non-trivial
-work does not select a workflow by itself. Workflow routing has two recommended entries: `direct` and `chain`.
+Workflow routing has two recommended entries: `direct` and `chain`.
+Use direct for bounded work. Chain requires approval and a checked intent.
+After intent validation, `execute` is the default; `full` needs both a design-risk category and a named unresolved design decision.
+Only full loads design and planning procedures. Use `git-workflow` to finish a chain.
+It verifies the result against the current intent for execute or the linked plan for full.
 
-- Before selecting a route, bounded discovery reads the request, relevant docs, affected
-  code, and available tests; missing evidence alone does not select `chain`.
-- `direct` executes a bounded request or diagnosis without formal intent/spec/plan artifacts.
-- `chain` starts with `fix-intent -> check-chain intent`. After intent-scoped analysis,
-  `execute` is the default; `full` needs both a design-risk category and a named unresolved
-  design decision. Both end with `check-chain result`, using the intent or plan as source.
-- Explicitly requested existing LoEn workflows use `loen:loop-*` skills and artifacts under `docs/loen/<topic>/`; a LoEn loop
-  does not require `fix-intent`, `superpowers:*`, or `$check-chain` unless the user
-  explicitly chooses chain for a separate non-LoEn change.
+The launcher disables global Superpowers and LoEn registration. Ten local Superpowers
+entry points keep debugging, tests, verification and reviews available on demand.
+Delegation requires explicit authorization. A user-owned skill collision requires review.
+Resolve the conflicting path without deleting user content. Restart the launcher after correction.
 
-Superpowers 6.3.0's `Spike`, `Bounded`, and `Architectural` paths do not replace these
-routes. `direct` and `chain/execute` skip brainstorming and reuse authorization for
-unchanged scope. `chain/full` enters `Architectural` without repeating path selection;
-its spec/plan checks and approvals remain required. LoEn keeps its own lifecycle.
+IDD->SDD/Superpowers and LoEn are separate workflow systems.
+Use `loop-start` to request a new loop or a named procedure such as `loop-status`.
+The harness reads native resources on demand. A restart restores checks for an active
+topic without launching a stage. A completed workspace alone stays inactive.
+Operating a LoEn loop does not require `fix-intent`, `superpowers:*`, or `check-chain`.
+
 Project instructions do not prescribe models, reasoning levels, or model-switch confirmations.
 
 Before implementation, `direct` and `chain/execute` establish the intended result,
@@ -392,11 +392,9 @@ Only the **codex binary** is fetched on demand (pinned by version + sha256 in th
 offline once the binary is present:
 
 - **Committed** — the curated Codex config template under `.codex-isolated/`: `AGENTS.md`,
-  `AGENTS.override.md`, **`config.toml`**, `rules/default.rules`, and the pre-installed
-  **Superpowers plugin** — its skills (`.codex-isolated/skills/`, excluding codex-managed
-  `.system/`) and its plugin cache (`.codex-isolated/plugins/cache/*/superpowers/…`). A clone
-  has the full skills framework with **no plugin install** — only the binary is fetched on
-  `--install`.
+  `AGENTS.override.md`, **`config.toml`**, `rules/default.rules`, and selected skill entries.
+  The pinned Superpowers cache supplies procedures and references without global activation.
+  Use `ICODEX_LOEN_MODE` to change the active loop level. See [LoEn runtime behavior](plugins/loen/README.md#runtime-enablement-in-icodex).
 - **Superpowers overlay source** — `vendor/superpowers/pin` selects one immutable
   materialized cache generation, while ordered zero-fuzz patches under
   `vendor/superpowers/patches/` carry icodex's validation-first workflow changes.

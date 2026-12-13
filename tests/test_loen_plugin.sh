@@ -98,76 +98,33 @@ if [[ -f "$ROOT/lib/plugin/loen.sh" ]]; then
   source "$ROOT/lib/plugin/loen.sh"
 fi
 
+
+mkdir -p "$ICODEX_SHARED_DIR/hooks"
+cp "$ROOT/.codex-isolated/hooks/loen-dispatch.py" "$ICODEX_SHARED_DIR/hooks/"
+cp "$ROOT/.codex-isolated/hooks.json" "$ICODEX_HOME_DIR/"
+cd "$tmp" || exit 1
 unset ICODEX_LOEN_MODE LOEN_MODE
-wire_code=0
-ensure_loen_wiring >/dev/null 2>"$tmp/loen-warn.log" || wire_code=$?
 cfg="$ICODEX_HOME_DIR/config.toml"
-marketplace="$ICODEX_HOME_DIR/tmp/marketplaces/ikeniborn"
-assert_eq "loen wiring exits zero" "0" "$wire_code"
-assert_eq "default mode exported" "off" "${LOEN_MODE:-}"
-default_enabled_count="$(awk '
-  /^\[/ { insec = ($0 == "[plugins.\"loen@ikeniborn\"]") }
-  insec && $0 == "enabled = true" { count++ }
-  END { print count + 0 }
-' "$cfg")"
-assert_eq "default mode leaves no enabled LoEn plugin" "0" "$default_enabled_count"
-
-export ICODEX_LOEN_MODE="advisory"
-ensure_loen_wiring >/dev/null 2>&1
-assert_eq "advisory mode exported" "advisory" "${LOEN_MODE:-}"
-assert_exit "runtime marketplace manifest created" 0 test -f "$marketplace/.agents/plugins/marketplace.json"
-assert_exit "runtime api marketplace manifest created" 0 test -f "$marketplace/.agents/plugins/api_marketplace.json"
-assert_exit "runtime loen symlink resolves" 0 test -f "$marketplace/plugins/loen/.codex-plugin/plugin.json"
-assert_contains "loen marketplace section written" "$(cat "$cfg")" "[marketplaces.ikeniborn]"
-assert_contains "loen marketplace source points to runtime root" "$(cat "$cfg")" "source = \"$marketplace\""
-assert_contains "loen plugin enabled" "$(cat "$cfg")" "[plugins.\"loen@ikeniborn\"]"
-assert_contains "loen plugin enabled true" "$(cat "$cfg")" "enabled = true"
-assert_contains "other marketplace preserved" "$(cat "$cfg")" "source = \"/keep/openai-curated\""
-assert_contains "marketplace manifest names loen" "$(cat "$marketplace/.agents/plugins/marketplace.json")" '"name": "loen"'
-assert_contains "marketplace manifest uses relative loen path" "$(cat "$marketplace/.agents/plugins/marketplace.json")" '"path": "./plugins/loen"'
-
+printf '\n[plugins."loen@ikeniborn"]\nenabled = true\n' >> "$cfg"
+assert_exit "upgrade global registration" 0 ensure_loen_wiring
+assert_eq "no default mode exported" "" "${LOEN_MODE:-}"
+assert_contains "other marketplace preserved" "$(cat "$cfg")" 'source = "/keep/openai-curated"'
+assert_contains "LoEn disabled globally" "$(grep -A1 -F '[plugins."loen@ikeniborn"]' "$cfg")" "enabled = false"
 before="$(cat "$cfg")"
-ensure_loen_wiring >/dev/null 2>&1
-assert_eq "loen wiring idempotent" "$before" "$(cat "$cfg")"
-
-for mode in advisory enforce strict; do
+for mode in advisory enforce strict off; do
   export ICODEX_LOEN_MODE="$mode"
-  ensure_loen_wiring >/dev/null 2>&1
-  assert_eq "mode exported: $mode" "$mode" "${LOEN_MODE:-}"
-  enabled_count="$(awk '
-    /^\[/ { insec = ($0 == "[plugins.\"loen@ikeniborn\"]") }
-    insec && $0 == "enabled = true" { count++ }
-    END { print count + 0 }
-  ' "$cfg")"
-  assert_eq "plugin enabled in $mode" "1" "$enabled_count"
+  assert_exit "inactive probe in $mode" 0 ensure_loen_wiring
+  assert_eq "no mode exported in $mode" "" "${LOEN_MODE:-}"
+  assert_eq "settings unchanged in $mode" "$before" "$(cat "$cfg")"
 done
 
-export ICODEX_LOEN_MODE="off"
-ensure_loen_wiring >/dev/null 2>&1
-assert_eq "off mode exported" "off" "${LOEN_MODE:-}"
-off_enabled_count="$(awk '
-  /^\[/ { insec = ($0 == "[plugins.\"loen@ikeniborn\"]") }
-  insec && $0 == "enabled = true" { count++ }
-  END { print count + 0 }
-' "$cfg")"
-assert_eq "off mode leaves no enabled LoEn plugin" "0" "$off_enabled_count"
-assert_exit "off mode keeps vendored cache" 0 test -f "$ICODEX_SHARED_DIR/plugins/cache/ikeniborn/loen/$version/.codex-plugin/plugin.json"
-
-export ICODEX_LOEN_MODE="bogus"
-ensure_loen_wiring >/dev/null 2>"$tmp/invalid-mode.log"
-assert_eq "invalid mode falls back to off" "off" "${LOEN_MODE:-}"
-assert_contains "invalid mode warns" "$(cat "$tmp/invalid-mode.log")" "invalid ICODEX_LOEN_MODE"
-
-legacy_refs="$(grep -R "lib/plugin/iwiki.sh" "$ROOT/lib/plugin/loen.sh" 2>/dev/null || true)"
-assert_eq "loen adapter does not reference legacy iwiki plugin path" "" "$legacy_refs"
-
+mkdir -p docs/loen/demo
+printf 'topic: demo\nstatus: active\n' > docs/loen/demo/loop.yaml
+assert_exit "explicit off conflicts with active loop" 2 ensure_loen_wiring
+unset ICODEX_LOEN_MODE
+assert_exit "automatic activation" 0 ensure_loen_wiring
 rm -rf "$ICODEX_SHARED_DIR/plugins/cache/ikeniborn/loen"
-missing_before="$(cat "$cfg")"
-export ICODEX_LOEN_MODE="advisory"
-missing_code=0
-missing_warn="$(ensure_loen_wiring 2>&1 >/dev/null)" || missing_code=$?
-assert_eq "missing loen cache does not fail" "0" "$missing_code"
-assert_contains "missing cache warns" "$missing_warn" "LoEn plugin not vendored"
-assert_eq "missing cache leaves config untouched" "$missing_before" "$(cat "$cfg")"
+assert_exit "active probe requires local resources" 2 ensure_loen_wiring
+assert_eq "missing cache leaves config untouched" "$before" "$(cat "$cfg")"
 
 finish

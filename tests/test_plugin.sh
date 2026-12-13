@@ -52,12 +52,9 @@ assert_eq "source rewritten to generated marketplace" "1" \
 assert_exit "marketplace manifest created" 0 test -f "$MARKETPLACE/.agents/plugins/marketplace.json"
 assert_exit "api marketplace manifest created" 0 test -f "$MARKETPLACE/.agents/plugins/api_marketplace.json"
 assert_exit "marketplace plugin path resolves" 0 test -f "$MARKETPLACE/plugins/superpowers/.codex-plugin/plugin.json"
-assert_exit "brainstorming skill link resolves" 0 test -f "$ICODEX_HOME_DIR/skills/brainstorming/SKILL.md"
-assert_exit "writing-plans skill link resolves" 0 test -f "$ICODEX_HOME_DIR/skills/writing-plans/SKILL.md"
-assert_eq "brainstorming skill points to vendored cache" "$CACHE/skills/brainstorming" \
-  "$(readlink "$ICODEX_HOME_DIR/skills/brainstorming")"
-assert_eq "writing-plans skill points to vendored cache" "$CACHE/skills/writing-plans" \
-  "$(readlink "$ICODEX_HOME_DIR/skills/writing-plans")"
+assert_exit "raw brainstorming payload stays private" 1 test -L "$ICODEX_HOME_DIR/skills/brainstorming"
+assert_exit "raw writing-plans payload stays private" 1 test -L "$ICODEX_HOME_DIR/skills/writing-plans"
+assert_eq "global activation disabled during upgrade" "enabled = false" "$(grep '^enabled' "$cfg")"
 assert_contains "manifest names superpowers" \
   "$(cat "$MARKETPLACE/.agents/plugins/marketplace.json")" '"name": "superpowers"'
 assert_contains "manifest uses relative plugin path" \
@@ -129,8 +126,7 @@ assert_eq "other section preserved" "1" "$(grep -cFx 'source = "/keep/me"' "$cfg
 mkdir -p "$ICODEX_SHARED_DIR/plugins/cache/other/superpowers/999/skills/brainstorming"
 printf test > "$ICODEX_SHARED_DIR/plugins/cache/other/superpowers/999/skills/brainstorming/SKILL.md"
 ensure_superpowers_wiring
-assert_eq "extra cache does not change pinned skill target" "$CACHE/skills/brainstorming" \
-  "$(readlink "$ICODEX_HOME_DIR/skills/brainstorming")"
+assert_exit "extra cache cannot expose a raw skill" 1 test -L "$ICODEX_HOME_DIR/skills/brainstorming"
 
 assert_preflight_failure() { # <description> <expected-message>
   local desc="$1" expected="$2" code=0 output
