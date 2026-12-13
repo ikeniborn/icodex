@@ -1,4 +1,11 @@
 ---
+result_check:
+  verdict: OK
+  source: plan
+  plan_hash: a47b337a3f69c7a4
+  last_run: 2026-12-13
+  reviewed: true
+  docs_checked: true
 review:
   plan_hash: a47b337a3f69c7a4
   last_run: 2026-12-13
