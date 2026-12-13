@@ -423,6 +423,10 @@ def linked_artifact(intent, rule):
 
 def reviewed_chain(topic, stage):
     """Select by accepted continuation and chain links, independent of session age."""
+    root = subprocess.check_output(
+        ["git", "rev-parse", "--show-toplevel"], text=True, stderr=subprocess.DEVNULL
+    ).rstrip("\n")
+    os.chdir(root)
     intent, mode = topic_intent(topic)
     if stage != "finish" and mode != "full":
         raise ValueError("full required")
