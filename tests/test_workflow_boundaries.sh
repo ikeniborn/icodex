@@ -20,10 +20,12 @@ assert_exit "LoEn Russian README exists" 0 test -f "$loen_readme_ru"
 if [[ -f "$agents" ]]; then
   agents_body="$(cat "$agents")"
   flat_agents_body="$(tr '\n' ' ' < "$agents" | sed 's/[[:space:]][[:space:]]*/ /g')"
-  assert_contains "Superpowers policy has LoEn carve-out" "$agents_body" "**LoEn carve-out:**"
-  assert_contains "LoEn lifecycle only" "$agents_body" "use the LoEn lifecycle"
-  assert_contains "LoEn skips fix-intent" "$agents_body" "Do not run \`fix-intent\`"
-  assert_contains "LoEn skips check-chain" "$flat_agents_body" "or \`\$check-chain\` merely because a LoEn loop is active"
+  chain="$ROOT/.codex-isolated/skills/fix-intent/references/task-modes.md"
+  flat_chain="$(tr '\n' ' ' < "$chain" | sed 's/[[:space:]][[:space:]]*/ /g')"
+  assert_contains "LoEn requires an explicit request" "$agents_body" 'Do not start a loop without an explicit request'
+  assert_contains "LoEn lifecycle only" "$agents_body" 'use its native procedure and checkpoints'
+  assert_contains "LoEn skips chain" "$agents_body" 'Do not invoke the chain for loop work'
+  assert_contains "LoEn checks never start a stage" "$agents_body" 'Do not advance a stage automatically'
   assert_contains "LoEn state path" "$agents_body" "\`docs/loen/<topic>/\`"
   assert_contains "topic rule is controllable-artifact scoped" "$agents_body" "workflow artifacts the agent can control"
   assert_contains "topic rule includes LoEn topic directory" "$agents_body" "LoEn topic directory, for LoEn loop work"
@@ -31,7 +33,7 @@ if [[ -f "$agents" ]]; then
   assert_contains "workflow requires routing discovery" "$flat_agents_body" 'Before selecting a workflow, perform bounded routing discovery'
   assert_contains "missing evidence does not select chain" "$flat_agents_body" 'Absence of evidence is not evidence for chain'
   assert_contains "chain branches after intent" "$agents_body" 'Continuation after intent: execute | full | n/a'
-  assert_contains "chain execute skips spec and plan" "$flat_agents_body" 'implements directly from the approved intent and marks Spec and Plan n/a'
+  assert_contains "chain execute skips spec and plan" "$flat_chain" 'implements directly from the approved intent and marks Spec and Plan n/a'
   assert_contains "task page precedes every task" "$agents_body" "Every project task"
   assert_contains "read-only work tracked" "$agents_body" "including read-only analysis"
   assert_contains "wiki is sole durable status" "$agents_body" "sole durable task index"
@@ -47,13 +49,13 @@ if [[ -f "$agents" ]]; then
   assert_exit "no live repository task log" 1 grep -qF "Task Log (docs/TODO.md)" "$agents"
   assert_contains "routing discovery excludes task-specific analysis" "$flat_agents_body" 'must not perform task-specific analysis, reproduction, or test execution before the task page is resolved'
   assert_contains "direct creates no chain artifacts but resolves a task page" "$flat_agents_body" 'Direct work creates no formal intent, spec, plan, or `check-chain` artifact, and resolves a wiki task page unless the conversational explanation exception applies.'
-  assert_contains "full continuation needs evidence" "$flat_agents_body" 'Recommend `full` only when both an enumerated design-risk category'
-  assert_contains "full requires an unresolved decision" "$flat_agents_body" 'named unresolved design decision'
+  assert_contains "full continuation needs evidence" "$flat_chain" 'Recommend `full` only when both an enumerated design-risk category'
+  assert_contains "full requires an unresolved decision" "$flat_chain" 'named unresolved design decision'
   assert_contains "direct skips fix-intent" "$agents_body" 'Direct work must not invoke `fix-intent`'
-  assert_contains "direct skips brainstorming" "$agents_body" '`superpowers:brainstorming`'
-  assert_contains "direct skips writing plans" "$agents_body" '`superpowers:writing-plans`'
-  assert_contains "direct skips plan execution skills" "$flat_agents_body" '`superpowers:subagent-driven-development`, or `superpowers:executing-plans`'
-  assert_contains "finishing skill remains available" "$agents_body" '`superpowers:finishing-a-development-branch` remains available'
+  assert_contains "direct skips planning" "$agents_body" 'or load planning and plan execution procedures'
+  assert_exit "no global Superpowers calls" 1 grep -q 'superpowers:' "$agents"
+  assert_contains "planning requires full" "$flat_chain" '## Full'
+  assert_contains "git-workflow owns completion" "$agents_body" 'chain result check at completion'
   assert_contains "verification evidence follows relevant inputs" "$flat_agents_body" 'Verification evidence remains valid while its declared relevant inputs are unchanged.'
   assert_contains "fresh verification is state based" "$flat_agents_body" 'Fresh means produced after the last relevant input change for the exact code-state fingerprint; it does not mean rerun in the current message.'
   assert_contains "read-only work skips code tests" "$flat_agents_body" 'Read-only and documentation-only tasks run no code tests.'

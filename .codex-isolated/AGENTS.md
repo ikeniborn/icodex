@@ -553,10 +553,9 @@ Create the worktree before writing a profile, intent, or other repository artifa
 
 ## Workflow Route Selection
 
-Classify the workflow before invoking `fix-intent`, `superpowers:brainstorming`, or
-creating chain artifacts. Superpowers skills are selected tools; using an applicable
-scoped skill does not by itself select `chain`. This rule overrides generic Superpowers
-wording that treats every behavior change as requiring brainstorming.
+Use direct by default for bounded work. Select the workflow before loading a specialized procedure.
+Reuse the existing task page and worktree when resuming the same topic.
+A skill invocation never changes the route.
 
 Before selecting a workflow, perform bounded routing discovery from only the request and
 project signals strictly necessary to derive domain, topic, and route. It creates no chain
@@ -578,26 +577,19 @@ schema or migration, security/concurrency/transaction/data-invariant behavior, o
 subsystem work. Chain does not imply spec and plan: that decision occurs only after
 `$check-chain intent` returns `OK`.
 
-Do not recommend LoEn as a workflow route. Preserve existing LoEn artifacts and history.
-Use its separate lifecycle only when the user explicitly requests an existing LoEn workflow.
+### LoEn
 
-### Select the chain continuation
-
-After intent validation, perform intent-scoped repository analysis and recommend
-`execute` by default when implementation and verification are bounded. It implements
-directly from the approved intent and marks Spec and Plan n/a. Recommend `full` only when
-both an enumerated design-risk category and a named unresolved design decision are present:
-a new module boundary, public compatibility strategy, architecture choice,
-schema/migration/security/concurrency/transaction/data-integrity invariant, or coupled
-subsystem design. Merely touching one of these areas is insufficient. General uncertainty,
-task size, or the word "non-trivial" are not triggers.
+Do not start a loop without an explicit request. Use `loop-start` for a new loop.
+For an existing loop, use its native procedure and checkpoints in `docs/loen/<topic>/`.
+Enable checks for an active loop on startup. Do not advance a stage automatically.
+Mirror milestones to the same task page. Do not invoke the chain for loop work.
+After closure, resume ordinary routing.
 
 ### Approval boundaries
 
-At task start, state the recommendation and its evidence. Do not invoke `fix-intent` or
-start chain until the user accepts that recommendation; an explicit chain request counts
-as acceptance. After intent validation, report `execute` or `full` with evidence and wait
-before starting `full`. Prefer `execute` when no full trigger is evidenced.
+State the recommendation and its evidence. Wait for acceptance before invoking `fix-intent`.
+An explicit chain request counts as acceptance. Follow the selected procedure in `fix-intent/references/task-modes.md`.
+Obtain approval before switching routes or continuations. Preserve existing approval boundaries.
 
 ### Direct work
 
@@ -609,11 +601,9 @@ profile does not pin the interactive parent model or require a continuation conf
 This does not alter the chain/App Server profile path.
 `@topic` is submitted as plain prompt text, not selected from Codex autocomplete: when
 the `@` menu opens, press `Esc`, finish `@topic <kebab-case-topic>`, then press Enter.
-Direct work must not invoke `fix-intent`, `superpowers:brainstorming`,
-`superpowers:writing-plans`, `superpowers:subagent-driven-development`, or
-`superpowers:executing-plans`. Scoped systematic debugging, TDD, and verification remain
-allowed. `superpowers:finishing-a-development-branch` remains available after verified
-direct or chain work. If direct scope crosses a chain trigger, stop and recommend chain.
+Direct work must not invoke `fix-intent` or load planning and plan execution procedures.
+Use scoped debugging, tests, verification and review on demand.
+If direct scope crosses a chain trigger, stop and recommend chain.
 
 ```text
 Workflow recommendation: direct | chain
@@ -679,74 +669,11 @@ Do not reinterview accepted intent decisions or create another authoritative bri
 Reuse this evidence while its relevant inputs remain unchanged.
 This readiness check creates no new lifecycle state, artifact, or unconditional approval gate.
 
-### Superpowers 6.3.0 compatibility
-
-`Spike`, `Bounded`, and `Architectural` are brainstorming paths, not additional workflow routes.
-Apply the selected project route before the generic `using-superpowers`, `brainstorming`, and `writing-plans` triggers, including plan-mode triggers.
-Use this mapping instead of repeating the brainstorming path classification:
-
-| Selected route and task | Required behavior |
-|-------------------------|-------------------|
-| `direct`: feasibility question resembling `Spike` | Investigate within the authorized scope. Report findings without invoking brainstorming or retaining a throwaway implementation as an approved deliverable. |
-| `direct`: local change resembling `Bounded` | Implement the authorized request with focused verification. Do not invoke brainstorming or add its separate design-approval step. |
-| `chain/execute` | Implement the approved intent. Skip brainstorming and formal spec/plan creation. |
-| `chain/full` | Use brainstorming's `Architectural` path. Produce the checked spec and plan required by the chain. |
-
-For `chain/full`, pass the approved intent and accepted continuation into brainstorming.
-During accepted `chain/full` brainstorming, consider the optional interface-design reference
-when a named unresolved decision concerns caller obligations or module ownership.
-If useful for that decision, read `$CODEX_HOME/skills/fix-intent/references/full-interface-design.md`.
-Apply it within the existing design discussion, before checked-spec approval; otherwise continue without it.
-This pilot adds no step to `direct` or `chain/execute` and selects no workflow route.
-Do not select `Spike` or `Bounded` after `full` has been accepted.
-Keep the required spec and plan checks and user approvals.
-
-For `direct` and `chain/execute`, reuse explicit authorization while its scope remains unchanged.
-Do not request approval again solely because Superpowers requires approval for its `Bounded` path.
-Preserve existing approval requirements for destructive actions, external actions, and scope changes.
-
-When evidence is incomplete, use bounded discovery instead of Superpowers' heavier-path default.
-Entering plan mode or using a scoped skill does not change the workflow route.
-If new evidence invalidates the selected route or continuation, report it and obtain the required approval before changing the workflow.
-Do not revise accepted artifacts to fit a newly selected path.
-
-## Chain Order
-
-After the user accepts chain, keep selected transitions gated by `check-chain`:
-
-**LoEn carve-out:** tasks that start, continue, audit, repair, research, review, or
-govern durable LoEn workspaces through `loen:loop-*` skills use the LoEn lifecycle
-only. Do not run `fix-intent`, `superpowers:brainstorming`,
-`superpowers:writing-plans`, `superpowers:subagent-driven-development`,
-`superpowers:executing-plans`, `superpowers:finishing-a-development-branch`, or
-`$check-chain` merely because a LoEn loop is active. LoEn loop artifacts live in
-`docs/loen/<topic>/`; parent mirrors material lifecycle evidence to the shared task
-page `TODO` and `Changelog` unless the user explicitly chooses the IDD->SDD chain for a
-separate non-LoEn change.
-
-1. `fix-intent` creates or updates `docs/superpowers/intents/*-intent.md`.
-2. `$check-chain intent` validates the intent.
-3. Record `workflow.route: chain` and `workflow.continuation: execute|full` in intent
-   frontmatter after the user accepts the continuation recommendation.
-4. For `execute`, skip brainstorming and writing-plans, implement from the approved
-   intent with scoped implementation skills, then run `$check-chain result <intent>`.
-5. For `full`, use the `Architectural` path in `superpowers:brainstorming` -> `$check-chain spec` ->
-   `superpowers:writing-plans` -> `$check-chain plan` -> plan execution.
-6. Run `$check-chain result <plan>` for `full`; result reconciliation always precedes
-   branch finishing.
-
-The Codex hook `.codex-isolated/hooks/chain-gate.py` enforces transitions when it
-can see them. It must gate both explicit `Skill` events and Codex skill-loading
-signals such as reading `skills/<name>/SKILL.md` through `Read` or `Bash`. It is a
-transition gate only: validation state still comes from frontmatter written by the
-`check-chain` skill.
-
 ## Execution Safeguards
 
 Preserve user approval requirements for destructive actions, external actions, and scope changes.
 Before implementation, state the execution strategy and its reason: parent execution or independent delegated tasks.
 For accepted `chain/full` plans, preserve the checked-plan execution choice unless the user already selected it.
-For accepted `chain/full` plans, consider `superpowers:subagent-driven-development` when independent tasks justify its coordination cost.
 For `direct` work, the prohibition on that skill does not prohibit separately authorized scoped delegation.
 Recommend delegation only when explicit ownership and verification justify the coordination cost.
 If delegation is already authorized, do not request the same approval again.
@@ -824,7 +751,7 @@ Test: every changed line must trace directly to the user's request.
 
 Apply this rule to every repository topic, including direct, chain, LoEn and read-only topics.
 Use the maintained `git-workflow` skill for startup, commits, PR/MR handling and cleanup.
-These rules override conflicting Superpowers options in `using-git-worktrees` and `finishing-a-development-branch`.
+Use only `git-workflow` for Git operations, including the chain result check at completion.
 
 1. For each new topic, automatically create a fresh `dev-<topic>` branch and sibling worktree without asking for confirmation.
    Use `../<project>-<branch>` relative to the primary checkout, even for the first branch.
