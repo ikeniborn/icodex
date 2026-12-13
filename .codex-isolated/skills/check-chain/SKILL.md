@@ -520,7 +520,7 @@ Closed checklist (do NOT extend). Never emits CRITICAL; never blocks a phase tra
 ---
 Next step after intent `OK`: honor its accepted continuation. `execute` goes directly to
 implementation and finishes with intent-backed result reconciliation; `full` goes to
-`superpowers:brainstorming`. If continuation is absent, recommend `execute|full` from
+`brainstorming`. If continuation is absent, recommend `execute|full` from
 evidence and obtain user acceptance before proceeding.
 
 ### spec checklist

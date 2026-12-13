@@ -138,6 +138,8 @@ until the user has explicitly approved the checked intent and this manifest.
    → update the draft topic profile when its context or routing selection changes →
    present the checked summary again → repeat.
 5. On approval, set `Status: approved` and set the topic profile `status: approved`.
+   Recheck the approved body with `$check-chain intent` before handoff.
+   If only the status changed, reuse the approval.
    Recommend `execute` or `full` from the checked
    intent and repository evidence:
    - `execute` when implementation and verification are bounded and no unresolved
