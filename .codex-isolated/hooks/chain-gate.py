@@ -17,7 +17,8 @@ The hook only GATES/NUDGES; it never validates. Validation is the check-chain sk
 run in a clean-context subagent; verdicts are collected in the main session.
 Communication is via frontmatter review:/result_check:.
 
-Session scoping — the gate resolves a candidate ONLY among artifacts owned by the
+Use --finish TOPIC for explicit completion. Planning and completion fail closed.
+Write guards resolve candidates only among artifacts owned by the
 current session (session_id), recorded in $CODEX_HOME/state/idd-sessions.json. A
 session that did not create an artifact is not gated by it. No session_id / no ledger
 → fail-open.
@@ -64,15 +65,17 @@ STAGE_RULES = {
                "hash_key": "plan_hash", "fix": "check-chain plan"},
     "result": {"dir": "plans", "glob": "*.md", "block": "result_check",
                "hash_key": "plan_hash", "fix": "check-chain result"},
+    "result_intent": {"dir": "intents", "glob": "*-intent.md", "block": "result_check",
+                      "hash_key": "intent_hash", "fix": "check-chain result"},
 }
 
-# PreToolUse skill → stage rule. Keys are the skill-name suffix after the last ':'.
+# Full-only procedures require a reviewed artifact from the active topic.
 GATE_MAP = {
-    "brainstorming": STAGE_RULES["intent"],
-    "writing-plans": STAGE_RULES["spec"],
-    "executing-plans": STAGE_RULES["plan"],
-    "subagent-driven-development": STAGE_RULES["plan"],
-    "finishing-a-development-branch": STAGE_RULES["result"],
+    "brainstorming": "intent",
+    "writing-plans": "spec",
+    "executing-plans": "plan",
+    "subagent-driven-development": "plan",
+    "dispatching-parallel-agents": "intent",
 }
 
 SPEC_RULE = STAGE_RULES["spec"]
@@ -85,8 +88,8 @@ NUDGE_RULES = [STAGE_RULES["intent"], STAGE_RULES["spec"], STAGE_RULES["plan"]]
 # ── session-ownership ledger ────────────────────────────────────────────
 LEDGER_MAX_AGE_SECONDS = 7 * 24 * 3600
 ARTIFACT_DIRS = ("intents", "specs", "plans")
-CLAIM_SKILLS = {"executing-plans", "subagent-driven-development"}
 SKILL_PATH_RE = re.compile(r"(?:^|/)skills/([^/\s\"']+)/SKILL\.md(?:$|[\s\"'])")
+SKILL_LOADER_RE = re.compile(r"/skills/_shared/superpowers\.py[\"']?\s+[\"']?([\w-]+)")
 SKILL_TOKEN_RE = re.compile(r"\bskill\s*[:=]\s*[\"']?(?:[\w-]+:)?([\w-]+)")
 
 
@@ -149,12 +152,6 @@ def record_ownership(data, tool, sid):
         for path in extract_paths(tool, data.get("tool_input") or {}):
             if _is_artifact(path):
                 record_owner(path, sid)
-    else:
-        skill = skill_from_event(data, tool)
-        if skill in CLAIM_SKILLS:
-            plan = newest_plan()
-            if plan:
-                record_owner(plan, sid)
 
 
 def normalize_skill(name):
@@ -169,6 +166,9 @@ def skill_from_path(path):
 def skill_from_text(text):
     if not isinstance(text, str):
         return ""
+    loader = SKILL_LOADER_RE.search(text)
+    if loader:
+        return loader.group(1)
     path_match = SKILL_PATH_RE.search(text.replace("\\", "/"))
     if path_match:
         return normalize_skill(path_match.group(1))
@@ -202,12 +202,6 @@ def resolve_candidate(rule, sid):
     if not owned:
         return None
     return max(owned, key=os.path.getmtime)
-
-
-def newest_plan():
-    pattern = os.path.join(DOCS_ROOT, PLAN_RULE["dir"], PLAN_RULE["glob"])
-    matches = glob.glob(pattern)
-    return max(matches, key=os.path.getmtime) if matches else None
 
 
 def body_hash(path):
@@ -292,7 +286,7 @@ def gate_reason(path, rule):
         return None
 
     phases = block_data.get("phases")
-    if not isinstance(phases, dict):
+    if not isinstance(phases, dict) or not phases:
         return "malformed phases"
     findings = block_data.get("findings", [])
     if not isinstance(findings, list):
@@ -395,18 +389,112 @@ def handle_write(data, tool, sid):
     sys.exit(0)
 
 
+def topic_intent(topic):
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", topic):
+        raise ValueError("invalid topic")
+    root = os.path.join(DOCS_ROOT, "intents")
+    matches = [p for p in glob.glob(os.path.join(root, "*-intent.md"))
+               if re.fullmatch(r"(?:\d{4}-\d{2}-\d{2}-)?" + topic + "-intent[.]md",
+                               os.path.basename(p))]
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous intent")
+    intent = matches[0]
+    with open(intent, encoding="utf-8") as f:
+        body = re.split(r"^---$", f.read(), maxsplit=2, flags=re.MULTILINE)[-1]
+    workflow = read_frontmatter(intent).get("workflow") or {}
+    statuses = [line.strip() for line in body.splitlines() if line.startswith("**Status:**")]
+    if (statuses != ["**Status:** approved"] or workflow.get("route") != "chain"
+            or workflow.get("continuation") not in ("execute", "full")):
+        raise ValueError("missing approval or continuation")
+    return intent, workflow["continuation"]
+
+
+def linked_artifact(intent, rule):
+    pattern = os.path.join(DOCS_ROOT, rule["dir"], rule["glob"])
+    matches = []
+    for path in glob.glob(pattern):
+        chain = read_frontmatter(path).get("chain")
+        if isinstance(chain, dict) and chain.get("intent") == intent:
+            matches.append((path, chain))
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous chain link")
+    return matches[0]
+
+
+def reviewed_chain(topic, stage):
+    """Select by accepted continuation and chain links, independent of session age."""
+    intent, mode = topic_intent(topic)
+    if stage != "finish" and mode != "full":
+        raise ValueError("full required")
+    if mode == "execute" or stage == "intent":
+        return [(intent, "intent")]
+    spec, _ = linked_artifact(intent, SPEC_RULE)
+    paths = [(intent, "intent"), (spec, "spec")]
+    if stage != "spec":
+        plan, chain = linked_artifact(intent, PLAN_RULE)
+        if chain.get("spec") != spec:
+            raise ValueError("mismatched plan and spec")
+        paths.append((plan, "plan"))
+    return paths
+
+
+def finish(args):
+    try:
+        topic, = args
+        paths = reviewed_chain(topic, "finish")
+        path, source = paths[-1]
+        result = read_frontmatter(path).get("result_check")
+        rule = STAGE_RULES["result_intent" if source == "intent" else "result"]
+        if (isinstance(result, dict) and result.get("source", "plan") == source
+                and validated(path, rule)
+                and all(validated(p, STAGE_RULES[s]) for p, s in paths)):
+            return 0
+    except Exception:
+        # Never pass an unreadable chain to the ordinary fail-open hook.
+        pass
+    print("chain-gate.py: verify the approved topic and links, then run check-chain result "
+          "on the selected intent or plan.", file=sys.stderr)
+    return 2
+
+
+def require_full(skill, sid):
+    try:
+        branch = subprocess.check_output(
+            ["git", "symbolic-ref", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        if not branch.startswith("dev-"):
+            raise ValueError("missing topic branch")
+        stage = GATE_MAP[skill]
+        paths = reviewed_chain(branch[4:], stage)
+        for path, name in paths:
+            rule = STAGE_RULES[name]
+            reason = gate_reason(path, rule)
+            if reason is not None:
+                block(path, reason, rule["fix"])
+        if stage == "plan":
+            record_owner(paths[-1][0], sid)
+    except Exception:
+        print("chain-gate.py: require chain/full on dev-<topic> and a unique reviewed "
+              "chain. Run " + STAGE_RULES[GATE_MAP[skill]]["fix"] + ".", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(0)
+
+
 def handle_skill(data, sid):
     skill = skill_from_event(data, data.get("tool_name"))
-    rule = GATE_MAP.get(skill)
-    if rule is None:
-        sys.exit(0)
-    candidate = resolve_candidate(rule, sid)
-    if candidate is None:
-        sys.exit(0)
-    reason = gate_reason(candidate, rule)
-    if reason is None:
-        sys.exit(0)
-    block(candidate, reason, rule["fix"])
+    if skill in GATE_MAP:
+        require_full(skill, sid)
+    # Retain protection for a manually installed legacy finishing skill.
+    if skill == "finishing-a-development-branch":
+        for name in ("result", "result_intent"):
+            rule = STAGE_RULES[name]
+            candidate = resolve_candidate(rule, sid)
+            if candidate:
+                reason = gate_reason(candidate, rule)
+                if reason is not None:
+                    block(candidate, reason, rule["fix"])
+                break
+    sys.exit(0)
 
 
 def rule_for(path):
@@ -481,6 +569,8 @@ def resolve_workdir(data):
 
 
 def main():
+    if sys.argv[1:2] == ["--finish"]:
+        sys.exit(finish(sys.argv[2:]))
     post = "--post" in sys.argv[1:]
     try:
         data = json.loads(sys.stdin.read())

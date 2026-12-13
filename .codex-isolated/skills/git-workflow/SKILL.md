@@ -146,6 +146,22 @@ Set the working directory for every subsequent command to the verified sibling p
 Return the branch, worktree path and base tip. Verify the pair again before staging or pushing.
 Keep the branch and worktree while the PR/MR is open. Integrate only through the approved PR/MR target.
 
+## Chain completion only
+
+Skip this step for startup, intermediate commits, direct work and LoEn.
+After result reconciliation, run this check before completing a chain task.
+Use the verified topic worktree root and set `topic` to the canonical ledger topic.
+
+```bash
+python3 "$CODEX_HOME/hooks/chain-gate.py" --finish "$topic"
+```
+
+On any failure, stop completion.
+Check the intent approval, accepted continuation and document links.
+Run `check-chain result` on the intent for `execute` or the plan for `full`.
+Retry the completion check after correcting the evidence.
+Obtain separate approval for publication.
+
 ## Guarded cleanup
 
 After confirmed merge, inspect the topic pair. Before closing any topic, repeat for the whole repository.

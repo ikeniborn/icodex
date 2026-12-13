@@ -12,6 +12,19 @@ cleanup() { rm -rf "$WORK" "$HOME_DIR"; }
 trap cleanup EXIT
 mkdir -p "$WORK/docs/superpowers/specs" "$WORK/docs/superpowers/plans"
 
+git -C "$WORK" init -q -b dev-foo
+mkdir -p "$WORK/docs/superpowers/intents"
+intent="$WORK/docs/superpowers/intents/foo-intent.md"
+cat > "$intent" <<EOF
+---
+workflow: {route: chain, continuation: full}
+review:
+  intent_hash: "$(printf '%s\n' '**Status:** approved' | sha256sum | cut -c1-16)"
+  phases: {structure: {status: passed}}
+---
+**Status:** approved
+EOF
+
 # A spec with a PASSING review block (all phases passed, hash matches body).
 SPEC="$WORK/docs/superpowers/specs/2026-06-30-foo-design.md"
 write_spec() { # <phase_status>
@@ -22,6 +35,7 @@ Body text."
   hash="$(printf '%s\n' "$body" | sha256sum | cut -c1-16)"
   cat > "$SPEC" <<EOF
 ---
+chain: {intent: docs/superpowers/intents/foo-intent.md}
 review:
   spec_hash: $hash
   phases:
@@ -40,6 +54,7 @@ Body text."
   hash="$(printf '%s\n' "$body" | sha256sum | cut -c1-16)"
   cat > "$SPEC" <<EOF
 ---
+chain: {intent: docs/superpowers/intents/foo-intent.md}
 review:
   spec_hash: $hash
 $1
@@ -56,6 +71,7 @@ Body text."
   hash="$(printf '%s\n' "$body" | sha256sum | cut -c1-16)"
   cat > "$SPEC" <<EOF
 ---
+chain: {intent: docs/superpowers/intents/foo-intent.md}
 review:
   spec_hash: $hash
   phases:
@@ -73,6 +89,7 @@ Body text."
   hash="$(printf '%s\n' "$body" | sha256sum | cut -c1-16)"
   cat > "$SPEC" <<EOF
 ---
+chain: {intent: docs/superpowers/intents/foo-intent.md}
 review:
   spec_hash: $hash
   phases: [
@@ -90,6 +107,7 @@ Body text."
   hash="$(printf '%s\n' "$body" | sha256sum | cut -c1-16)"
   cat > "$path" <<EOF
 ---
+chain: {intent: docs/superpowers/intents/foo-intent.md}
 review:
   spec_hash: $hash
   phases:
@@ -127,6 +145,9 @@ assert_eq "pending spec blocks writing-plans SKILL.md read" "2" "$(run_gate "$sk
 # 2b. Some Codex surfaces expose skill activation only through shell-visible text.
 skill_bash='{"session_id":"s1","tool_name":"Bash","tool_input":{"cmd":"sed -n '\''1,120p'\'' .codex-isolated/plugins/cache/openai-curated/superpowers/3fdeeb49/skills/writing-plans/SKILL.md"}}'
 assert_eq "pending spec blocks writing-plans bash read" "2" "$(run_gate "$skill_bash")"
+
+skill_loader='{"session_id":"s1","tool_name":"Bash","tool_input":{"cmd":"python3 \"$CODEX_HOME/skills/_shared/superpowers.py\" writing-plans"}}'
+assert_eq "pending spec blocks the local procedure loader" "2" "$(run_gate "$skill_loader")"
 
 # 2c. LoEn workflow skills are not part of the IDD/Superpowers gate.
 loen_skill_read='{"session_id":"s1","tool_name":"Read","tool_input":{"file_path":".codex-isolated/plugins/cache/ikeniborn/loen/0.2.0/skills/loop-start/SKILL.md"}}'
@@ -181,9 +202,9 @@ assert_eq "quoted spec path blocks without shell fail-open" "2" "$(run_gate "$sh
 # 8. Malformed stdin -> fail-open (exit 0).
 assert_eq "malformed stdin fail-open" "0" "$(run_gate 'not json')"
 
-# 9. No owned artifact (session s2) -> escape/allow (exit 0).
+# A resumed session still needs a reviewed chain.
 skill2='{"session_id":"s2","tool_name":"Skill","tool_input":{"skill":"superpowers:writing-plans"}}'
-assert_eq "unowned spec does not gate other session" "0" "$(run_gate "$skill2")"
+assert_eq "another session cannot skip a chain check" "2" "$(run_gate "$skill2")"
 
 check_directory_and_reason_regressions() {
   python3 - "$ROOT" <<'PY'
@@ -204,12 +225,26 @@ failures = []
 with tempfile.TemporaryDirectory() as temp:
     base = Path(temp)
     own, foreign, home = base/'own space', base/'foreign', base/'home'
+    for root in (own, foreign):
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "dev-foo"], cwd=root, check=True)
+        for stage, name, body in (("intent", "foo-intent", "**Status:** approved"),
+                                  ("spec", "foo-design", "# Design")):
+            path = root / "docs/superpowers" / (stage + "s") / (name + ".md")
+            path.parent.mkdir(parents=True)
+            digest = hashlib.sha256((body + "\n").encode()).hexdigest()[:16]
+            link = ("workflow: {route: chain, continuation: full}" if stage == "intent"
+                    else "chain: {intent: docs/superpowers/intents/foo-intent.md}")
+            path.write_text(f'---\n{link}\nreview:\n  {stage}_hash: "{digest}"\n'
+                            '  phases: {structure: {status: passed}}\n---\n' + body + '\n')
+
     def plan(root, value):
         p = root/'docs/superpowers/plans'/('fixture-' + marker + '.md')
         p.parent.mkdir(parents=True, exist_ok=True)
         body = '# Plan\n'
         field = '  plan_hash: ' + value + '\n' if value is not None else '  body_sha256: unused\n'
-        p.write_text('---\nreview:\n' + field + '  phases:\n    structure: {status: passed}\n  findings: []\n---\n' + body)
+        p.write_text('---\nchain:\n  intent: docs/superpowers/intents/foo-intent.md\n'
+                     '  spec: docs/superpowers/specs/foo-design.md\nreview:\n' + field + '  phases:\n    structure: {status: passed}\n  findings: []\n---\n' + body)
         return p
     digest = hashlib.sha256(b'# Plan\n').hexdigest()[:16]
     target = plan(own, '"' + digest + '"')

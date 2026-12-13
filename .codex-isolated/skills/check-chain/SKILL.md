@@ -755,6 +755,9 @@ available to the first generated report.
      docs_checked: true
    ```
 
+After an OK result, use the `git-workflow` chain completion step.
+It invokes `chain-gate.py --finish` for the canonical topic before completion.
+
 #### Step 9. Optional report offer
 
 After result reconciliation, terminal verdict, and the Step 8 state write, ask the user
