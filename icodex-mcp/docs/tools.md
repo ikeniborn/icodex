@@ -51,7 +51,7 @@
 - `developer_instructions` (`string`) — дополнительные системные/разработческие инструкции для turn.
 - `output_schema` (`object`) — JSON Schema для структурированного финального ответа; при валидном JSON результат дополнительно возвращается в поле `structured_output`, а промежуточные комментарии модели отделяются в `commentary` от чистого `final_text` (совместимое поле `text` также содержит чистый финальный ответ).
 - `backend` (`"app-server" | "exec"`) — движок запуска (по умолчанию `app-server`).
-- `timeout_seconds` (`number`) — лимит синхронного ожидания до авто-промоушена в `job_id` (по умолчанию `120`).
+- `timeout_seconds` (`number`) — лимит синхронного ожидания до авто-промоушена в `job_id` (по умолчанию `--default-timeout`, мягко ограничивается потолком `--max-wait-timeout`, в ответе возвращаются `effective_timeout_seconds` и `timeout_clamped`).
 - `async_mode` (`boolean`) — сразу вернуть `job_id` без синхронного ожидания.
 
 **Пример вызова (изолированная реализация в worktree с `high` reasoning):**
@@ -80,7 +80,7 @@
 - `command` (`string[]`, обязательный) — массив `argv`, например `["git", "status", "-sb"]`.
 - `cwd` (`string`), `sandbox`, `network_access`, `writable_roots`, `context_profile`.
 - `env` (`object`) — дополнительные переменные окружения (переопределение зарезервированных ключей `ICODEX_MCP_DEPTH`, `ICODEX_MCP_MAX_DEPTH`, `CODEX_HOME` запрещено и отклоняется).
-- `timeout_ms` (`integer`) — таймаут в миллисекундах (булевые и отрицательные значения отклоняются).
+- `timeout_ms` (`integer`) — таймаут в миллисекундах (булевые и отрицательные значения отклоняются; мягко ограничивается серверным потолком `--max-wait-timeout`, в ответе возвращаются `effective_timeout_seconds` и `timeout_clamped`; при клиентской отмене `notifications/cancelled` выполняется `command/exec/terminate` по `processId`).
 - `output_bytes_cap` (`integer`) — лимит размера вывода в байтах.
 
 ---
@@ -95,6 +95,7 @@
 - `sha` (`string`), `title` (`string`) — коммит и заголовок (для `commit`).
 - `instructions` (`string`) — произвольная инструкция ревью (для `custom`).
 - `cwd`, `model`, `reasoning_effort`, `router_preset`, `sandbox`, `context_profile`, `disable_nested_mcp`, `enable_iwiki`, `search_mode`, `web_search`, `thread_id`, `timeout_seconds`, `async_mode`.
+- Поддерживает двойной `turn.id` (`review/start` -> `turn/started` с `rootTurnId`), фолбэк текста из `exitedReviewMode.review`, проброс `token_usage` и `error`, а также прерывание по актуальному `active_turn_id`. `icodex_job_steer` для ревью детерминированно возвращает `job_not_steerable`.
 
 ---
 
@@ -120,16 +121,16 @@
 
 Управление тредами Codex в выбранном профиле контекста:
 - `action`: `"list"` (по умолчанию), `"read"`, `"archive"`, `"delete"`.
-- `thread_id` (обяз. для `read`, `archive` и `delete`; `delete` вызывает `thread/delete` и отклоняется с `thread_busy`, если на треде есть активный turn), `include_turns`, `limit`, `cursor`, `search_term`, `archived`, `context_profile`, `cwd`.
+- `thread_id` (обяз. для `read`, `archive` и `delete`; `delete` вызывает `thread/delete` и отклоняется с `thread_busy`, если на треде есть активный turn), `include_turns` (для `action="read"` по умолчанию `true`, но для ephemeral-тредов при `-32600` автоматически откатывается к `includeTurns=false` и возвращает `turns_omitted_ephemeral: true`; явное `include_turns: true` пробрасывает ошибку), `limit`, `cursor`, `search_term`, `archived`, `context_profile`, `cwd`.
 
 ---
 
 ## 7. Управление джобами: `icodex_job_status`, `icodex_job_wait`, `icodex_job_steer`, `icodex_job_cancel`
 
-- **`icodex_job_status`:** параметр `job_id` (если не передан — возвращает сводку по всем отслеживаемым джобам).
-- **`icodex_job_wait`:** `job_id` (обяз.), `timeout_seconds` — ждёт завершения, стримя `notifications/progress`; если таймаут снова истёк, возвращает актуальный `running` snapshot с обновлённым `partial_text`.
-- **`icodex_job_steer`:** `job_id` (обяз.), `prompt` (обяз.), `images` (опц.) — отправляет `turn/steer` (`threadId`, `expectedTurnId`, `input`) в активный App Server джоб (`icodex_run` / `icodex_review`) без отмены turn. Для завершённых или CLI-джобов (`exec`, `run-task`, `orchestrate`) отклоняется fail-closed (`job_not_running` / `job_not_steerable`).
-- **`icodex_job_cancel`:** `job_id` (обяз.) — отправляет `turn/interrupt` в `app-server` или завершает группу процессов (`SIGTERM` -> `SIGKILL`) для CLI-джобов.
+- **`icodex_job_status`:** параметр `job_id` (если не передан — возвращает сводку по всем отслеживаемым джобам). В снимок включены аддитивные поля активности: `phase` (включая `queued`), `thread_status`, `progress_count`, `last_activity_at`, `seconds_since_last_activity`, `last_progress_message`, `active_item`, `activity_summary`, `recent_activity` (<= 10), `worker_alive`, `effective_timeout_seconds`, `timeout_clamped`.
+- **`icodex_job_wait`:** `job_id` (обяз.), `timeout_seconds` (мягко ограничивается `--max-wait-timeout`) — ждёт завершения, стримя `notifications/progress` (включая периодический heartbeat) и `notifications/message` на смене фаз; если таймаут снова истёк, возвращает актуальный `running` snapshot с обновлённым `partial_text` и телеметрией активности.
+- **`icodex_job_steer`:** `job_id` (обяз.), `prompt` (обяз.), `images` (опц.) — отправляет `turn/steer` (`threadId`, `expectedTurnId`, `input`) в активный App Server джоб `icodex_run` без отмены turn. Для завершённых, ревью (`icodex_review`) и CLI-джобов (`exec`, `run-task`, `orchestrate`) отклоняется fail-closed (`job_not_running` / `job_not_steerable`).
+- **`icodex_job_cancel`:** `job_id` (обяз.) — отправляет `turn/interrupt` в `app-server` (по актуальному `active_turn_id`) или завершает группу процессов (`SIGTERM` -> `SIGKILL`) для CLI-джобов.
 
 ---
 
@@ -138,7 +139,7 @@
 Без параметров. Возвращает:
 - версии `icodex-mcp`, `icodex` и бинаря `codex`;
 - активный транспорт (`stdio` / `http`);
-- действующую политику безопасности (`default_sandbox`, `max_sandbox`, `default_context`, `allowed_roots`, `current_depth`, `max_depth`, `default_timeout_seconds`);
+- действующую политику безопасности (`default_sandbox`, `max_sandbox`, `default_context`, `allowed_roots`, `current_depth`, `max_depth`, `default_timeout_seconds`, `max_wait_timeout_seconds`, `heartbeat_interval_seconds`);
 - готовность авторизации (`auth_json_present`, `openai_api_key_set`, `pii_proxy_active`);
 - статус конфигурации `iwiki` (`remote_configured`, `local_configured`) и `search` (`search_mode`, `router_search_mode`, `framework_search_ready`) без секретов;
 - статус пресетов роутера (`ready`, `missing_env_keys`, `search_mode`);

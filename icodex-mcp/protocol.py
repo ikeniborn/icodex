@@ -1,18 +1,32 @@
-"""MCP JSON-RPC 2.0 protocol dispatcher (supports 2025-03-26 and 2024-11-05)."""
+"""MCP JSON-RPC 2.0 protocol dispatcher (supports 2025-11-25, 2025-06-18, 2025-03-26, and 2024-11-05)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
+import os
+import sys
+import time
 from typing import Any, Awaitable, Callable
 
 from version import __version__
 from jobs import CancelHook
 from tools import RuntimeContext, dispatch_tool, get_tool_definitions
 
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+_LOG_LEVEL_SEVERITY: dict[str, int] = {
+    "debug": 10,
+    "info": 20,
+    "notice": 25,
+    "warning": 30,
+    "error": 40,
+    "critical": 50,
+    "alert": 60,
+    "emergency": 70,
+}
 
 NotificationSender = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -26,6 +40,48 @@ class MCPProtocol:
         self._in_flight_tasks: dict[str | int, asyncio.Task[Any]] = {}
         self._client_cancelled_ids: set[str | int] = set()
         self.log_level: str = "info"
+
+    def _debug_enabled(self) -> bool:
+        return (
+            os.environ.get("ICODEX_MCP_DEBUG_PROTOCOL") == "1"
+            or self.ctx.base_env.get("ICODEX_MCP_DEBUG_PROTOCOL") == "1"
+        )
+
+    def _debug_log(self, event: str, **fields: Any) -> None:
+        if not self._debug_enabled():
+            return
+        parts = [f"{k}={v}" for k, v in fields.items() if v is not None]
+        line = f"[icodex-mcp:proto] {event}" + (" " + " ".join(parts) if parts else "")
+        with contextlib.suppress(Exception):
+            sys.stderr.write(self.ctx.redact(line) + "\n")
+            sys.stderr.flush()
+
+    def _should_emit_log(self, level: str) -> bool:
+        return _LOG_LEVEL_SEVERITY.get(level, 20) >= _LOG_LEVEL_SEVERITY.get(self.log_level, 20)
+
+    async def emit_log(
+        self,
+        send_notification: NotificationSender | None,
+        level: str,
+        message: str,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        if send_notification is None or not self._should_emit_log(level):
+            return
+        payload_data: Any = dict(data) if data is not None else self.ctx.redact(message)
+        if isinstance(payload_data, dict) and isinstance(payload_data.get("message"), str):
+            payload_data["message"] = self.ctx.redact(payload_data["message"])
+        await send_notification(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {
+                    "level": level,
+                    "logger": "icodex-mcp",
+                    "data": payload_data,
+                },
+            }
+        )
 
     async def handle_message(
         self,
@@ -55,8 +111,11 @@ class MCPProtocol:
 
         # Notifications (no id)
         if not has_id:
+            self._debug_log("recv_notification", method=method)
             await self._handle_notification(method, params)
             return None
+
+        self._debug_log("recv_request", id=req_id, method=method)
 
         # Requests (with id)
         if method == "initialize":
@@ -66,6 +125,7 @@ class MCPProtocol:
                 if isinstance(client_ver, str) and client_ver in SUPPORTED_PROTOCOL_VERSIONS
                 else DEFAULT_PROTOCOL_VERSION
             )
+            self._debug_log("initialize", requested=client_ver, negotiated=negotiated)
             return self._result(
                 req_id,
                 {
@@ -86,8 +146,9 @@ class MCPProtocol:
 
         if method == "logging/setLevel":
             level = params.get("level")
-            if isinstance(level, str) and level:
-                self.log_level = level
+            if not isinstance(level, str) or level not in _LOG_LEVEL_SEVERITY:
+                return self._error(req_id, -32602, f"Invalid params: unsupported logging level {level!r}")
+            self.log_level = level
             return self._result(req_id, {})
 
         if method == "tools/list":
@@ -104,6 +165,7 @@ class MCPProtocol:
         if method == "notifications/cancelled":
             target_id = params.get("requestId")
             if target_id is not None:
+                self._debug_log("client_cancelled", request_id=target_id)
                 await self.cancel_request(target_id)
             return
 
@@ -139,6 +201,13 @@ class MCPProtocol:
 
         meta = params.get("_meta")
         progress_token = meta.get("progressToken") if isinstance(meta, dict) else None
+        started = time.monotonic()
+        self._debug_log(
+            "tool_call_start",
+            id=req_id,
+            tool=name,
+            has_progress_token=progress_token is not None,
+        )
 
         progress_sender = None
         if progress_token is not None and send_notification is not None:
@@ -147,10 +216,16 @@ class MCPProtocol:
                 notif_params: dict[str, Any] = {
                     "progressToken": progress_token,
                     "progress": progress,
-                    "message": message,
+                    "message": self.ctx.redact(message),
                 }
                 if total is not None:
                     notif_params["total"] = total
+                self._debug_log(
+                    "send_progress",
+                    id=req_id,
+                    tool=name,
+                    progress=progress,
+                )
                 await send_notification(
                     {
                         "jsonrpc": "2.0",
@@ -160,6 +235,15 @@ class MCPProtocol:
                 )
 
             progress_sender = _send_progress
+
+        log_sender = None
+        if send_notification is not None:
+
+            async def _send_log(level: str, message: str, data: dict[str, Any] | None = None) -> None:
+                self._debug_log("send_log", id=req_id, tool=name, level=level)
+                await self.emit_log(send_notification, level, message, data)
+
+            log_sender = _send_log
 
         def _register_cancel(hook: CancelHook) -> None:
             self._in_flight_cancels[req_id] = hook
@@ -174,7 +258,23 @@ class MCPProtocol:
                 name,
                 arguments,
                 progress_sender=progress_sender,
+                log_sender=log_sender,
                 on_register_cancel=_register_cancel,
+            )
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            err_code = (
+                payload.get("error", {}).get("code")
+                if isinstance(payload.get("error"), dict)
+                else None
+            )
+            self._debug_log(
+                "tool_call_done",
+                id=req_id,
+                tool=name,
+                status=payload.get("status"),
+                is_error=bool(is_error),
+                error_code=err_code,
+                elapsed_ms=elapsed_ms,
             )
             text = json.dumps(payload, ensure_ascii=False, indent=2)
             return self._result(
@@ -188,6 +288,8 @@ class MCPProtocol:
         except asyncio.CancelledError:
             if req_id not in self._client_cancelled_ids:
                 raise
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self._debug_log("tool_call_cancelled", id=req_id, tool=name, elapsed_ms=elapsed_ms)
             payload = {
                 "status": "cancelled",
                 "error": {"code": "request_cancelled", "message": "Request cancelled by client"},

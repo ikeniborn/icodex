@@ -356,15 +356,37 @@ class StreamableHttpTransport:
         await writer.drain()
 
         write_lock = asyncio.Lock()
+        disconnected = asyncio.Event()
 
         async def _send_sse(payload: dict[str, Any]) -> None:
+            if disconnected.is_set():
+                return
             frame = f"event: message\ndata: {json.dumps(payload, separators=(',', ':'), ensure_ascii=False)}\n\n"
             async with write_lock:
-                writer.write(frame.encode("utf-8"))
-                await writer.drain()
+                if disconnected.is_set():
+                    return
+                try:
+                    writer.write(frame.encode("utf-8"))
+                    await writer.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    disconnected.set()
 
-        response = await self.protocol.handle_message(msg, send_notification=_send_sse)
-        if response is not None:
+        handle_task = asyncio.create_task(
+            self.protocol.handle_message(msg, send_notification=_send_sse)
+        )
+        disc_waiter = asyncio.create_task(disconnected.wait())
+        done, pending = await asyncio.wait(
+            {handle_task, disc_waiter}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for p in pending:
+            p.cancel()
+        for p in pending:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await p
+        if handle_task not in done:
+            return
+        response = handle_task.result()
+        if response is not None and not disconnected.is_set():
             await _send_sse(response)
 
     async def _send_json(

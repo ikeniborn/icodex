@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -2605,6 +2606,1104 @@ for line in sys.stdin:
                 httpd.server_close()
         finally:
             shutil.rmtree(probe_root, ignore_errors=True)
+
+    async def test_zombie_reader_oversized_line_safe_close_and_recovery(self) -> None:
+        oversized_mock = self._test_parent / "oversized-mock-codex"
+        oversized_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    m = msg.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        sys.stdout.write(json.dumps({'id': msg['id'], 'result': {'serverInfo': {'name': 'm'}}}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif m == 'thread/start':\n"
+            "        sys.stdout.write(json.dumps({'id': msg['id'], 'result': {'thread': {'id': 't1'}}}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif m == 'turn/start':\n"
+            "        # Emit a single line way larger than stream_limit=128 and stay alive on stdin\n"
+            "        sys.stdout.write(json.dumps({'method': 'item/agentMessage/delta', 'params': {'threadId': 't1', 'delta': 'X' * 2048}}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        oversized_mock.chmod(0o755)
+
+        proc = AppServerProcess(
+            [str(oversized_mock), "app-server", "--stdio"],
+            cwd=self.workspace,
+            env=dict(os.environ),
+            stream_limit=128,
+        )
+        await proc.start(init_timeout=5.0)
+        child_pid = proc.pid
+        self.assertIsNotNone(child_pid)
+        self.assertTrue(proc.is_alive)
+        await proc.request("thread/start", {}, timeout=5.0)
+        col = TurnCollector(thread_id="t1")
+        proc.attach_collector("t1", col)
+
+        with self.assertRaises(Exception):
+            await proc.request("turn/start", {"threadId": "t1"}, timeout=5.0)
+
+        await asyncio.wait_for(col.done.wait(), timeout=5.0)
+        self.assertEqual((col.terminal_turn or {}).get("status"), "failed")
+        # Reader failed -> is_alive MUST immediately be False (never zombie True)
+        self.assertFalse(proc.is_alive)
+        # Safe close from outside must not deadlock or raise
+        await asyncio.wait_for(proc.close(), timeout=5.0)
+        # Child OS process must be reaped/terminated
+        for _ in range(30):
+            try:
+                os.kill(child_pid, 0)
+                await asyncio.sleep(0.05)
+            except ProcessLookupError:
+                break
+        else:
+            self.fail(f"Oversized-reader child PID {child_pid} stayed alive as zombie")
+
+    async def test_review_dual_turn_id_cancel_no_steer_error_and_token_usage(self) -> None:
+        log_file = self._test_parent / "review-dual.log"
+        dual_mock = self._test_parent / "dual-review-codex"
+        dual_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, threading, time\n"
+            f"LOG = {str(log_file)!r}\n"
+            "wlock = threading.Lock()\n"
+            "interrupted = set()\n"
+            "def send(o):\n"
+            "    with wlock:\n"
+            "        sys.stdout.write(json.dumps(o) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "def log(entry):\n"
+            "    with open(LOG, 'a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps(entry) + '\\n')\n"
+            "tcnt = 0\n"
+            "for raw in sys.stdin:\n"
+            "    line = raw.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    msg = json.loads(line)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    rid, m, p = msg['id'], msg.get('method'), msg.get('params') or {}\n"
+            "    if m == 'initialize':\n"
+            "        send({'id': rid, 'result': {'serverInfo': {'name': 'dual'}}})\n"
+            "    elif m == 'thread/start':\n"
+            "        tcnt += 1\n"
+            "        tid = f'thr-{tcnt}'\n"
+            "        send({'id': rid, 'result': {'thread': {'id': tid, 'ephemeral': True}}})\n"
+            "        # Emit a stale early idle event right after thread/start to verify clear_early_events!\n"
+            "        send({'method': 'thread/status/changed', 'params': {'threadId': tid, 'status': {'type': 'idle'}}})\n"
+            "    elif m == 'review/start':\n"
+            "        tid = p['threadId']\n"
+            "        tgt = p.get('target') or {}\n"
+            "        root_id = f'root-{tcnt}'\n"
+            "        child_id = f'child-{tcnt}'\n"
+            "        send({'id': rid, 'result': {'reviewThreadId': tid, 'turn': {'id': root_id, 'status': 'inProgress'}}})\n"
+            "        def _run(tid=tid, root_id=root_id, child_id=child_id, instr=tgt.get('instructions', '')):\n"
+            "            send({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': child_id, 'rootTurnId': root_id, 'status': 'inProgress'}}})\n"
+            "            send({'method': 'item/started', 'params': {'threadId': tid, 'turnId': child_id, 'item': {'id': 'er1', 'type': 'enteredReviewMode'}}})\n"
+            "            if 'WAIT_CANCEL' in instr:\n"
+            "                for _ in range(100):\n"
+            "                    if child_id in interrupted:\n"
+            "                        send({'method': 'turn/completed', 'params': {'threadId': tid, 'turnId': child_id, 'turn': {'id': child_id, 'status': 'interrupted'}}})\n"
+            "                        return\n"
+            "                    time.sleep(0.05)\n"
+            "                send({'method': 'turn/completed', 'params': {'threadId': tid, 'turnId': child_id, 'turn': {'id': child_id, 'status': 'completed'}}})\n"
+            "                return\n"
+            "            send({'method': 'thread/tokenUsage/updated', 'params': {'threadId': tid, 'tokenUsage': {'totalTokens': 321}}})\n"
+            "            send({'method': 'item/completed', 'params': {'threadId': tid, 'turnId': child_id, 'item': {'id': 'ex1', 'type': 'exitedReviewMode', 'review': 'Review fallback finding #1'}}})\n"
+            "            if 'WITH_ERROR' in instr:\n"
+            "                send({'method': 'error', 'params': {'threadId': tid, 'turnId': child_id, 'error': {'message': 'non-fatal warning'}}})\n"
+            "            send({'method': 'turn/completed', 'params': {'threadId': tid, 'turnId': child_id, 'turn': {'id': child_id, 'status': 'completed'}}})\n"
+            "        threading.Thread(target=_run, daemon=True).start()\n"
+            "    elif m == 'turn/interrupt':\n"
+            "        log({'interrupt': p})\n"
+            "        interrupted.add(p.get('turnId'))\n"
+            "        send({'id': rid, 'result': {'interrupted': True}})\n"
+            "    else:\n"
+            "        send({'id': rid, 'error': {'code': -32601, 'message': f'unknown {m}'}})\n",
+            encoding="utf-8",
+        )
+        dual_mock.chmod(0o755)
+
+        pool = AppServerPool(dual_mock)
+        jobs = JobManager()
+        ctx = RuntimeContext(
+            icodex_root=REPO_ROOT,
+            shared_dir=self.shared_dir,
+            homes_dir=self.homes_dir,
+            codex_bin=dual_mock,
+            startup_cwd=self.workspace,
+            security=SecurityConfig(max_sandbox="workspace-write", allowed_roots=(self.workspace,)),
+            pool=pool,
+            jobs=jobs,
+            base_env={"PATH": os.environ.get("PATH", "")},
+        )
+        proto = MCPProtocol(ctx)
+
+        async def _call_local(name: str, arguments: dict) -> tuple[dict, bool]:
+            resp = await proto.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+            )
+            return resp["result"]["structuredContent"], resp["result"]["isError"]
+
+        try:
+            # A. Cancel uses child turn_id (not root), and steer fails deterministically with job_not_steerable
+            sc_start, err_start = await _call_local(
+                "icodex_review",
+                {"target_type": "custom", "instructions": "WAIT_CANCEL", "cwd": str(self.workspace), "async_mode": True},
+            )
+            self.assertFalse(err_start, sc_start)
+            jid = sc_start["job_id"]
+            await asyncio.sleep(0.15)
+            sc_steer, err_steer = await _call_local("icodex_job_steer", {"job_id": jid, "prompt": "change focus"})
+            self.assertTrue(err_steer)
+            self.assertEqual(sc_steer["error"]["code"], "job_not_steerable")
+
+            sc_cancel, err_cancel = await _call_local("icodex_job_cancel", {"job_id": jid})
+            self.assertFalse(err_cancel)
+            self.assertEqual(sc_cancel["status"], "cancelled")
+            logged = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertTrue(any(e["interrupt"]["turnId"] == "child-1" for e in logged), f"Expected child-1 in {logged}")
+
+            # B. exitedReviewMode fallback text + token_usage + error propagation
+            sc_rev, err_rev = await _call_local(
+                "icodex_review",
+                {"target_type": "custom", "instructions": "WITH_ERROR", "cwd": str(self.workspace)},
+            )
+            self.assertFalse(err_rev, sc_rev)
+            self.assertEqual(sc_rev["final_text"], "Review fallback finding #1")
+            self.assertEqual(sc_rev["turn_id"], "child-2")
+            self.assertEqual(sc_rev["token_usage"], {"totalTokens": 321})
+            self.assertIn("error", sc_rev)
+            self.assertEqual(sc_rev["error"]["error"]["message"], "non-fatal warning")
+        finally:
+            await jobs.shutdown_all()
+            await pool.close_all()
+
+    async def test_evict_idle_protects_long_turn_and_inflight_rpc(self) -> None:
+        slow_mock = self._test_parent / "slow-rpc-codex"
+        slow_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, threading, time\n"
+            "wlock = threading.Lock()\n"
+            "def send(o):\n"
+            "    with wlock:\n"
+            "        sys.stdout.write(json.dumps(o) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    rid, m = msg['id'], msg.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        send({'id': rid, 'result': {'serverInfo': {'name': 'slow'}}})\n"
+            "    elif m == 'command/exec':\n"
+            "        def _slow_exec(r=rid):\n"
+            "            time.sleep(0.35)\n"
+            "            send({'id': r, 'result': {'exitCode': 0, 'stdout': 'done', 'stderr': ''}})\n"
+            "        threading.Thread(target=_slow_exec, daemon=True).start()\n"
+            "    elif m == 'thread/start':\n"
+            "        send({'id': rid, 'result': {'thread': {'id': 't1'}}})\n"
+            "    elif m == 'turn/start':\n"
+            "        send({'id': rid, 'result': {'turn': {'id': 'turn-1', 'status': 'inProgress'}}})\n"
+            "        def _slow_turn():\n"
+            "            time.sleep(0.35)\n"
+            "            send({'method': 'turn/completed', 'params': {'threadId': 't1', 'turnId': 'turn-1', 'turn': {'id': 'turn-1', 'status': 'completed'}}})\n"
+            "        threading.Thread(target=_slow_turn, daemon=True).start()\n",
+            encoding="utf-8",
+        )
+        slow_mock.chmod(0o755)
+
+        pool = AppServerPool(slow_mock, idle_ttl=0.12)
+        home = self._test_parent / "evict-home"
+        home.mkdir(exist_ok=True)
+        try:
+            proc = await pool.acquire(home, self.workspace, dict(os.environ))
+            # 1. In-flight RPC (command/exec) longer than idle_ttl must NOT be evicted
+            rpc_task = asyncio.create_task(proc.request("command/exec", {"command": ["true"]}, timeout=5.0))
+            await asyncio.sleep(0.2)
+            self.assertEqual(await pool.evict_idle(), 0)
+            self.assertTrue(proc.is_alive)
+            res = await rpc_task
+            self.assertEqual(res["exitCode"], 0)
+
+            # 2. Active turn longer than idle_ttl must NOT be evicted
+            await proc.request("thread/start", {}, timeout=5.0)
+            col = TurnCollector(thread_id="t1")
+            proc.attach_collector("t1", col)
+            proc.active_turns += 1
+            try:
+                await proc.request("turn/start", {"threadId": "t1"}, timeout=5.0)
+                await asyncio.sleep(0.2)
+                self.assertEqual(await pool.evict_idle(), 0)
+                self.assertTrue(proc.is_alive)
+                await asyncio.wait_for(col.done.wait(), timeout=5.0)
+            finally:
+                proc.active_turns = max(0, proc.active_turns - 1)
+                proc.mark_activity()
+                proc.detach_collector("t1", col)
+
+            # 3. Once truly idle beyond idle_ttl, evict_idle evicts cleanly
+            await asyncio.sleep(0.2)
+            self.assertEqual(await pool.evict_idle(), 1)
+            self.assertFalse(proc.is_alive)
+        finally:
+            await pool.close_all()
+
+    async def test_reconciliation_thread_closed_ephemeral_persistent_and_atomic_attach(self) -> None:
+        from app_server_client import AppServerError
+
+        # 1. thread/closed finalizes immediately (with collected message -> completed; empty -> failed)
+        c_closed_ok = TurnCollector(thread_id="t-ok", turn_id="turn-1")
+        c_closed_ok.handle_notification("item/completed", {"turnId": "turn-1", "item": {"id": "a1", "type": "agentMessage", "text": "Done before close"}})
+        c_closed_ok.handle_notification("thread/closed", {"threadId": "t-ok"})
+        self.assertTrue(c_closed_ok.done.is_set())
+        self.assertEqual((c_closed_ok.terminal_turn or {}).get("status"), "completed")
+        self.assertEqual(c_closed_ok.final_text, "Done before close")
+
+        c_closed_empty = TurnCollector(thread_id="t-empty", turn_id="turn-1")
+        c_closed_empty.handle_notification("thread/closed", {"threadId": "t-empty"})
+        self.assertTrue(c_closed_empty.done.is_set())
+        self.assertEqual((c_closed_empty.terminal_turn or {}).get("status"), "failed")
+        self.assertEqual(((c_closed_empty.terminal_turn or {}).get("error") or {}).get("code"), "thread_closed")
+
+        # 2. Persistent thread/status/changed (active -> idle without turn/completed) reconciles via thread/read(includeTurns=True)
+        read_calls: list[dict] = []
+
+        async def _reconcile_persistent(tid: str) -> dict:
+            read_calls.append({"tid": tid, "mode": "persistent"})
+            return {
+                "id": tid,
+                "status": {"type": "idle"},
+                "turns": [
+                    {
+                        "id": "turn-p1",
+                        "status": "completed",
+                        "items": [{"id": "m1", "type": "agentMessage", "text": "Recovered from thread/read"}],
+                    }
+                ],
+            }
+
+        c_pers = TurnCollector(
+            thread_id="t-pers",
+            turn_id="turn-p1",
+            reconcile_fn=_reconcile_persistent,
+            reconcile_grace_seconds=0.1,
+        )
+        # Stale idle before active/turn_started must NOT schedule reconcile
+        c_pers.handle_notification("thread/status/changed", {"threadId": "t-pers", "status": {"type": "idle"}})
+        await asyncio.sleep(0.15)
+        self.assertFalse(c_pers.done.is_set())
+        self.assertEqual(len(read_calls), 0)
+
+        c_pers.handle_notification("thread/status/changed", {"threadId": "t-pers", "status": {"type": "active"}})
+        c_pers.handle_notification("thread/status/changed", {"threadId": "t-pers", "status": {"type": "idle"}})
+        await asyncio.wait_for(c_pers.done.wait(), timeout=2.0)
+        self.assertEqual(len(read_calls), 1)
+        self.assertEqual(c_pers.final_text, "Recovered from thread/read")
+        self.assertEqual((c_pers.terminal_turn or {}).get("status"), "completed")
+
+        # 3. Normal turn/completed arriving during grace window cancels reconcile timer (0 thread/read calls)
+        normal_reads = 0
+
+        async def _reconcile_never(tid: str) -> dict:
+            nonlocal normal_reads
+            normal_reads += 1
+            return {"id": tid, "status": {"type": "idle"}}
+
+        c_norm = TurnCollector(
+            thread_id="t-norm",
+            turn_id="turn-n1",
+            reconcile_fn=_reconcile_never,
+            reconcile_grace_seconds=0.25,
+        )
+        c_norm.handle_notification("thread/status/changed", {"threadId": "t-norm", "status": {"type": "active"}})
+        c_norm.handle_notification("thread/status/changed", {"threadId": "t-norm", "status": {"type": "idle"}})
+        await asyncio.sleep(0.05)
+        c_norm.handle_notification("turn/completed", {"threadId": "t-norm", "turnId": "turn-n1", "turn": {"id": "turn-n1", "status": "completed"}})
+        await asyncio.sleep(0.3)
+        self.assertEqual(normal_reads, 0, "Normal turn/completed must cancel reconcile timer")
+
+        # 4. Ephemeral thread reconciliation via real _make_reconcile_fn falling back on -32600
+        from tools import _make_reconcile_fn
+
+        eph_calls: list[dict] = []
+
+        class _FakeProc:
+            is_alive = True
+
+            async def request(self, method: str, params: dict, timeout: float = 10.0) -> dict:
+                eph_calls.append(dict(params))
+                if params.get("includeTurns") is True:
+                    raise AppServerError("ephemeral threads do not support includeTurns", rpc_code=-32600)
+                return {"thread": {"id": params["threadId"], "status": {"type": "idle"}, "ephemeral": True}}
+
+        c_eph = TurnCollector(
+            thread_id="t-eph",
+            turn_id="turn-e1",
+            reconcile_fn=_make_reconcile_fn(_FakeProc()),  # type: ignore[arg-type]
+            reconcile_grace_seconds=0.1,
+        )
+        c_eph.handle_notification("turn/started", {"threadId": "t-eph", "turn": {"id": "turn-e1"}})
+        c_eph.handle_notification("item/completed", {"threadId": "t-eph", "turnId": "turn-e1", "item": {"id": "e1", "type": "agentMessage", "text": "Ephemeral answer"}})
+        c_eph.handle_notification("thread/status/changed", {"threadId": "t-eph", "status": {"type": "idle"}})
+        await asyncio.wait_for(c_eph.done.wait(), timeout=2.0)
+        self.assertEqual([c["includeTurns"] for c in eph_calls], [True, False])
+        self.assertEqual(c_eph.final_text, "Ephemeral answer")
+        self.assertEqual((c_eph.terminal_turn or {}).get("status"), "completed")
+
+        # 5. Atomic attach_collector refuses silent overwrite of active collector
+        dummy_proc = AppServerProcess(["/bin/true"], cwd=self.workspace, env={})
+        active_c1 = TurnCollector(thread_id="dup-thr")
+        active_c2 = TurnCollector(thread_id="dup-thr")
+        dummy_proc.attach_collector("dup-thr", active_c1)
+        with self.assertRaises(AppServerError) as dup_ctx:
+            dummy_proc.attach_collector("dup-thr", active_c2)
+        self.assertEqual(dup_ctx.exception.code, "thread_busy")
+
+    async def test_heartbeat_burst_throttling_phase_logs_and_queued_snapshot(self) -> None:
+        # 1. Burst delta throttling + O(1) partial_text_length + milestone telemetry
+        cb_events: list[tuple[str, dict]] = []
+        col = TurnCollector(
+            thread_id="t-burst",
+            turn_id="turn-b1",
+            progress_cb=lambda ev, p: cb_events.append((ev, p)),
+            delta_throttle_seconds=0.25,
+        )
+        col.handle_notification("item/started", {"turnId": "turn-b1", "item": {"id": "cmd1", "type": "commandExecution", "command": "pytest"}})
+        col.handle_notification("item/commandExecution/outputDelta", {"turnId": "turn-b1", "delta": "running..."})
+        col.handle_notification("item/completed", {"turnId": "turn-b1", "item": {"id": "cmd1", "type": "commandExecution", "command": "pytest"}})
+        col.handle_notification("item/reasoning/summaryTextDelta", {"turnId": "turn-b1", "delta": "thinking"})
+        col.handle_notification("item/mcpToolCall/progress", {"turnId": "turn-b1", "message": "indexing 50%"})
+        col.handle_notification("turn/plan/updated", {"turnId": "turn-b1", "plan": [{"step": "a"}, {"step": "b"}]})
+        for i in range(500):
+            col.handle_notification("item/agentMessage/delta", {"turnId": "turn-b1", "itemId": "m1", "delta": "a"})
+        await col.flush_progress()
+        col.cancel_timers()
+
+        self.assertEqual(len(col.partial_text), 500)
+        self.assertEqual(col.partial_text_length, 500)
+        delta_emits = [e for e in cb_events if e[0] == "delta"]
+        self.assertLessEqual(len(delta_emits), 3, f"500 burst deltas must be throttled, got {len(delta_emits)}")
+        snap_col = col.activity_snapshot()
+        self.assertEqual(snap_col["activity_summary"]["commands_executed"], 1)
+        self.assertEqual(snap_col["activity_summary"]["delta_chars"], 500)
+        self.assertLessEqual(len(snap_col["recent_activity"]), 10)
+        self.assertIn("plan_updated", [e["event"] for e in snap_col["recent_activity"]])
+
+        # 2. Periodic heartbeat during start_and_await + wait_job without resetting last_activity_at,
+        #    plus queued phase under max_concurrent_runs=1 and notifications/message on phase transitions
+        jm = JobManager(max_concurrent_runs=1, heartbeat_interval=0.1)
+        gate1 = asyncio.Event()
+        gate2 = asyncio.Event()
+        progress_msgs: list[str] = []
+        log_msgs: list[tuple[str, str, dict | None]] = []
+
+        async def _prog(_p: float, _t: float | None, msg: str) -> None:
+            progress_msgs.append(msg)
+
+        async def _log(level: str, msg: str, data: dict | None) -> None:
+            log_msgs.append((level, msg, data))
+
+        async def _slow_runner_1(job) -> dict:
+            job.set_phase("running", message="slot 1 working")
+            await job.emit_phase_log("running", "slot 1 working", force=True)
+            job.started_event.set()
+            await gate1.wait()
+            return {"status": "completed", "text": "r1"}
+
+        async def _slow_runner_2(job) -> dict:
+            job.set_phase("running", message="slot 2 working")
+            job.started_event.set()
+            await gate2.wait()
+            return {"status": "completed", "text": "r2"}
+
+        try:
+            res1 = await jm.start_and_await(
+                kind="run",
+                metadata={"n": 1},
+                runner=_slow_runner_1,
+                timeout_seconds=0.35,
+                progress_sender=_prog,
+                log_sender=_log,
+            )
+            self.assertEqual(res1["status"], "running")
+            self.assertTrue(res1["promoted"])
+            self.assertTrue(any(m.startswith("heartbeat:") for m in progress_msgs), progress_msgs)
+            # Heartbeats must NOT reset seconds_since_last_activity back to 0!
+            self.assertGreaterEqual(res1["seconds_since_last_activity"], 0.2)
+            self.assertTrue(res1["worker_alive"])
+            self.assertGreaterEqual(res1["progress_count"], 2)
+            self.assertTrue(any(lvl == "info" for lvl, _, _ in log_msgs), log_msgs)
+
+            # Start job 2 while slot 1 holds the semaphore -> must report phase == "queued"
+            res2 = await jm.start_and_await(
+                kind="run",
+                metadata={"n": 2},
+                runner=_slow_runner_2,
+                timeout_seconds=0.15,
+            )
+            self.assertEqual(res2["status"], "running")
+            self.assertEqual(res2["phase"], "queued")
+            self.assertTrue(res2["worker_alive"])
+            snap2 = jm.get(res2["job_id"]).to_snapshot()  # type: ignore[union-attr]
+            self.assertEqual(snap2["phase"], "queued")
+
+            # Heartbeat also runs during wait_job
+            wait_msgs: list[str] = []
+
+            async def _wprog(_p: float, _t: float | None, msg: str) -> None:
+                wait_msgs.append(msg)
+
+            res1_wait = await jm.wait_job(res1["job_id"], timeout_seconds=0.25, progress_sender=_wprog)
+            self.assertIsNotNone(res1_wait)
+            self.assertTrue(any(m.startswith("heartbeat:") for m in wait_msgs), wait_msgs)
+
+            gate1.set()
+            gate2.set()
+            done1 = await jm.wait_job(res1["job_id"], timeout_seconds=2.0)
+            done2 = await jm.wait_job(res2["job_id"], timeout_seconds=2.0)
+            self.assertEqual(done1["status"], "completed")
+            self.assertEqual(done2["status"], "completed")
+        finally:
+            gate1.set()
+            gate2.set()
+            await jm.shutdown_all()
+
+    async def test_max_wait_timeout_clamp_exec_cancel_and_ephemeral_thread_read(self) -> None:
+        term_log = self._test_parent / "exec-term.log"
+        clamp_mock = self._test_parent / "clamp-mock-codex"
+        clamp_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, threading, time\n"
+            f"TERM_LOG = {str(term_log)!r}\n"
+            "wlock = threading.Lock()\n"
+            "terminated = set()\n"
+            "def send(o):\n"
+            "    with wlock:\n"
+            "        sys.stdout.write(json.dumps(o) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    rid, m, p = msg['id'], msg.get('method'), msg.get('params') or {}\n"
+            "    if m == 'initialize':\n"
+            "        send({'id': rid, 'result': {'serverInfo': {'name': 'clamp'}}})\n"
+            "    elif m == 'command/exec':\n"
+            "        cmd = p.get('command') or []\n"
+            "        pid = p.get('processId')\n"
+            "        if cmd and cmd[0] == 'SLEEP_FOREVER':\n"
+            "            def _wait_term(r=rid, pid=pid):\n"
+            "                for _ in range(100):\n"
+            "                    if pid in terminated:\n"
+            "                        send({'id': r, 'result': {'exitCode': 143, 'stdout': '', 'stderr': 'terminated'}})\n"
+            "                        return\n"
+            "                    time.sleep(0.05)\n"
+            "                send({'id': r, 'result': {'exitCode': 0, 'stdout': 'done', 'stderr': ''}})\n"
+            "            threading.Thread(target=_wait_term, daemon=True).start()\n"
+            "        else:\n"
+            "            send({'id': rid, 'result': {'exitCode': 0, 'stdout': json.dumps({'timeoutMs': p.get('timeoutMs'), 'processId': pid}), 'stderr': ''}})\n"
+            "    elif m == 'command/exec/terminate':\n"
+            "        pid = p.get('processId')\n"
+            "        terminated.add(pid)\n"
+            "        with open(TERM_LOG, 'a', encoding='utf-8') as f:\n"
+            "            f.write(str(pid) + '\\n')\n"
+            "        send({'id': rid, 'result': {}})\n"
+            "    elif m == 'thread/read':\n"
+            "        if p.get('threadId') == 'eph-1' and p.get('includeTurns') is True:\n"
+            "            send({'id': rid, 'error': {'code': -32600, 'message': 'ephemeral threads do not support includeTurns'}})\n"
+            "        else:\n"
+            "            send({'id': rid, 'result': {'thread': {'id': p.get('threadId'), 'ephemeral': True, 'status': {'type': 'idle'}}}})\n"
+            "    elif m == 'thread/start':\n"
+            "        send({'id': rid, 'result': {'thread': {'id': 't-slow'}}})\n"
+            "    elif m == 'turn/start':\n"
+            "        send({'id': rid, 'result': {'turn': {'id': 'turn-s1', 'status': 'inProgress'}}})\n"
+            "        def _slow():\n"
+            "            time.sleep(2.0)\n"
+            "            send({'method': 'turn/completed', 'params': {'threadId': 't-slow', 'turnId': 'turn-s1', 'turn': {'id': 'turn-s1', 'status': 'completed'}}})\n"
+            "        threading.Thread(target=_slow, daemon=True).start()\n"
+            "    elif m == 'turn/interrupt':\n"
+            "        send({'id': rid, 'result': {'interrupted': True}})\n",
+            encoding="utf-8",
+        )
+        clamp_mock.chmod(0o755)
+
+        pool = AppServerPool(clamp_mock)
+        jobs = JobManager(heartbeat_interval=0.1)
+        ctx = RuntimeContext(
+            icodex_root=REPO_ROOT,
+            shared_dir=self.shared_dir,
+            homes_dir=self.homes_dir,
+            codex_bin=clamp_mock,
+            startup_cwd=self.workspace,
+            security=SecurityConfig(max_sandbox="workspace-write", allowed_roots=(self.workspace,)),
+            pool=pool,
+            jobs=jobs,
+            base_env={"PATH": os.environ.get("PATH", "")},
+            default_timeout=0.4,
+            max_wait_timeout=0.5,
+        )
+        proto = MCPProtocol(ctx)
+
+        async def _call_c(name: str, arguments: dict, req_id: int = 1) -> tuple[dict, bool]:
+            resp = await proto.handle_message(
+                {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+            )
+            return resp["result"]["structuredContent"], resp["result"]["isError"]
+
+        try:
+            # 1. icodex_run timeout_seconds soft-clamped to max_wait_timeout=0.5
+            sc_run, err_run = await _call_c(
+                "icodex_run",
+                {"prompt": "hi", "cwd": str(self.workspace), "timeout_seconds": 999},
+            )
+            self.assertFalse(err_run, sc_run)
+            self.assertEqual(sc_run["status"], "running")
+            self.assertEqual(sc_run["effective_timeout_seconds"], 0.5)
+            self.assertTrue(sc_run["timeout_clamped"])
+
+            # 2. icodex_job_wait timeout_seconds soft-clamped to max_wait_timeout=0.5
+            sc_wait, err_wait = await _call_c(
+                "icodex_job_wait",
+                {"job_id": sc_run["job_id"], "timeout_seconds": 999},
+            )
+            self.assertFalse(err_wait, sc_wait)
+            self.assertEqual(sc_wait["effective_timeout_seconds"], 0.5)
+            self.assertTrue(sc_wait["timeout_clamped"])
+            await _call_c("icodex_job_cancel", {"job_id": sc_run["job_id"]})
+
+            # 3. icodex_exec_command clamps timeout_ms and sends processId
+            sc_ex, err_ex = await _call_c(
+                "icodex_exec_command",
+                {"command": ["echo", "ok"], "cwd": str(self.workspace), "timeout_ms": 999999},
+            )
+            self.assertFalse(err_ex, sc_ex)
+            self.assertEqual(sc_ex["effective_timeout_seconds"], 0.5)
+            self.assertTrue(sc_ex["timeout_clamped"])
+            echoed = json.loads(sc_ex["stdout"])
+            self.assertEqual(echoed["timeoutMs"], 500)
+            self.assertTrue(str(echoed["processId"]).startswith("exec_"))
+
+            # 4. icodex_exec_command cancelled via MCP notifications/cancelled invokes command/exec/terminate
+            exec_task = asyncio.create_task(
+                proto.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 77,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "icodex_exec_command",
+                            "arguments": {"command": ["SLEEP_FOREVER"], "cwd": str(self.workspace), "timeout_ms": 500},
+                        },
+                    }
+                )
+            )
+            await asyncio.sleep(0.15)
+            await proto.handle_message(
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 77}}
+            )
+            exec_resp = await asyncio.wait_for(exec_task, timeout=3.0)
+            self.assertTrue(exec_resp["result"]["isError"])
+            self.assertTrue(term_log.is_file(), "command/exec/terminate must have been invoked")
+            self.assertTrue(term_log.read_text(encoding="utf-8").strip().startswith("exec_"))
+
+            # 5. icodex_threads(action="read") ephemeral fallback
+            sc_rd_def, err_rd_def = await _call_c(
+                "icodex_threads",
+                {"action": "read", "thread_id": "eph-1", "cwd": str(self.workspace)},
+            )
+            self.assertFalse(err_rd_def, sc_rd_def)
+            self.assertTrue(sc_rd_def.get("turns_omitted_ephemeral"))
+            self.assertEqual(sc_rd_def["thread"]["id"], "eph-1")
+
+            # Explicit include_turns=True still surfaces the error
+            sc_rd_exp, err_rd_exp = await _call_c(
+                "icodex_threads",
+                {"action": "read", "thread_id": "eph-1", "include_turns": True, "cwd": str(self.workspace)},
+            )
+            self.assertTrue(err_rd_exp)
+            self.assertIn("ephemeral", sc_rd_exp["error"]["message"].lower())
+        finally:
+            await jobs.shutdown_all()
+            await pool.close_all()
+
+    async def test_bounded_home_lock_timeout_and_profile_stderr_progress(self) -> None:
+        import fcntl
+        from homes import _file_lock
+
+        # 1. Bounded flock timeout raises PolicyError("home_lock_timeout") instead of blocking forever
+        lock_file = self._test_parent / "held.lock"
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.assertRaises(PolicyError) as lerr:
+                with _file_lock(lock_file, timeout=0.15):
+                    pass
+            self.assertEqual(lerr.exception.code, "home_lock_timeout")
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # 2. lib/profile/app_server.py opt-in ICODEX_PROFILE_PROGRESS=1 writes single-line progress to stderr only
+        profile_dir = str(REPO_ROOT / "lib" / "profile")
+        fake_as = self._test_parent / "profile-progress-as"
+        fake_as.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    rid, m = msg['id'], msg.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'id': rid, 'result': {'ok': True}}), flush=True)\n"
+            "    elif m == 'turn/start':\n"
+            "        print(json.dumps({'id': rid, 'result': {'turn': {'id': 't1'}}}), flush=True)\n"
+            "        print(json.dumps({'method': 'item/started', 'params': {'item': {'type': 'commandExecution'}}}), flush=True)\n"
+            "        print(json.dumps({'method': 'item/completed', 'params': {'item': {'type': 'commandExecution'}}}), flush=True)\n"
+            "        print(json.dumps({'method': 'turn/completed', 'params': {'turn': {'id': 't1', 'status': 'completed', 'items': []}}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake_as.chmod(0o755)
+
+        probe_code = (
+            f"import json, sys; sys.path.insert(0, {profile_dir!r}); "
+            "from pathlib import Path; from app_server import AppServerClient; "
+            f"c = AppServerClient([{str(fake_as)!r}], Path({str(self.workspace)!r})); "
+            "c.request('initialize', {}); "
+            "c.request('turn/start', {}); "
+            "t = c.wait_for_turn('t1'); c.close(); "
+            "print(json.dumps({'status': t['status']}))"
+        )
+        # Opt-in enabled -> stderr has [icodex-profile], stdout is strictly valid JSON
+        env_on = dict(os.environ, ICODEX_PROFILE_PROGRESS="1")
+        p_on = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, env=env_on, timeout=10)
+        self.assertEqual(p_on.returncode, 0, p_on.stderr)
+        self.assertEqual(json.loads(p_on.stdout.strip()), {"status": "completed"})
+        self.assertIn("[icodex-profile] event=item_started item_type=commandExecution", p_on.stderr)
+        self.assertIn("[icodex-profile] phase=completed event=turn_completed", p_on.stderr)
+
+        # Opt-in unset -> zero [icodex-profile] output on stderr, stdout still clean JSON
+        env_off = {k: v for k, v in os.environ.items() if k != "ICODEX_PROFILE_PROGRESS"}
+        p_off = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, env=env_off, timeout=10)
+        self.assertEqual(p_off.returncode, 0, p_off.stderr)
+        self.assertEqual(json.loads(p_off.stdout.strip()), {"status": "completed"})
+        self.assertEqual(p_off.stderr.strip(), "")
+
+        # 3. _run_profile_subcommand passes ICODEX_PROFILE_PROGRESS=1 and ingests stderr progress into Job
+        progress_runner = self._test_parent / "progress-runner.py"
+        progress_runner.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "sys.stderr.write('[icodex-profile] event=task_started topic=demo task=t1\\n')\n"
+            "sys.stderr.flush()\n"
+            "print(json.dumps({'progress_env': os.environ.get('ICODEX_PROFILE_PROGRESS')}), flush=True)\n",
+            encoding="utf-8",
+        )
+        progress_runner.chmod(0o755)
+        old_runner = self.ctx.runner_script
+        self.ctx.runner_script = progress_runner
+        try:
+            notifs: list[dict] = []
+
+            async def _collect(m: dict) -> None:
+                notifs.append(m)
+
+            resp = await self.proto.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icodex_run_task",
+                        "arguments": {"topic": "demo", "task_id": "t1", "cwd": str(self.workspace)},
+                        "_meta": {"progressToken": "pt-prof"},
+                    },
+                },
+                send_notification=_collect,
+            )
+            sc = resp["result"]["structuredContent"]
+            self.assertFalse(resp["result"]["isError"], sc)
+            self.assertEqual(sc["parsed"]["progress_env"], "1")
+            prog_texts = [n["params"]["message"] for n in notifs if n.get("method") == "notifications/progress"]
+            self.assertTrue(any("[icodex-profile] event=task_started" in t for t in prog_texts), prog_texts)
+        finally:
+            self.ctx.runner_script = old_runner
+
+        # 4. _run_via_exec_fallback feeds redacted stderr lines into Job progress
+        stderr_exec_bin = self._test_parent / "stderr-exec-codex"
+        stderr_exec_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "sys.stderr.write('exec working step 1 super-secret-gpu-token-value\\n')\n"
+            "sys.stderr.flush()\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'EXEC_STDERR_OK'}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        stderr_exec_bin.chmod(0o755)
+        old_bin = self.ctx.codex_bin
+        self.ctx.codex_bin = stderr_exec_bin
+        try:
+            exec_notifs: list[dict] = []
+
+            async def _collect_exec(m: dict) -> None:
+                exec_notifs.append(m)
+
+            resp_ex = await self.proto.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 92,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icodex_run",
+                        "arguments": {"prompt": "hello", "backend": "exec", "cwd": str(self.workspace)},
+                        "_meta": {"progressToken": "pt-exec"},
+                    },
+                },
+                send_notification=_collect_exec,
+            )
+            sc_ex = resp_ex["result"]["structuredContent"]
+            self.assertFalse(resp_ex["result"]["isError"], sc_ex)
+            self.assertEqual(sc_ex["final_text"], "EXEC_STDERR_OK")
+            ex_prog = [n["params"]["message"] for n in exec_notifs if n.get("method") == "notifications/progress"]
+            self.assertTrue(any("exec_stderr: exec working step 1" in t for t in ex_prog), ex_prog)
+            self.assertFalse(any("super-secret-gpu-token-value" in t for t in ex_prog), ex_prog)
+        finally:
+            self.ctx.codex_bin = old_bin
+
+    async def test_terminal_job_pump_guard_concurrent_wait_heartbeats_and_progress_redaction(self) -> None:
+        from jobs import Job
+        from tools import _redact_collector_snapshot
+
+        # 1. Late _progress_pump callback must NOT overwrite terminal job.phase or active_item
+        j = Job(job_id="j-term", kind="run")
+
+        async def _slow_cb(_ev: str, _p: dict) -> None:
+            await asyncio.sleep(0.05)
+            j.apply_collector_snapshot(col.activity_snapshot())
+
+        col = TurnCollector(thread_id="t-term", turn_id="u-term", progress_cb=_slow_cb)
+        col.handle_notification(
+            "item/started",
+            {"turnId": "u-term", "item": {"id": "c1", "type": "commandExecution", "command": "echo super-secret-gpu-token-value"}},
+        )
+        col.cancel_timers()
+        j.status = "cancelled"
+        j.phase = "cancelled"
+        j.active_item = None
+        j.done_event.set()
+        await asyncio.sleep(0.1)
+        self.assertEqual(j.phase, "cancelled")
+        self.assertIsNone(j.active_item)
+        # Also verify _redact_collector_snapshot redacts secrets in active_item.summary and recent_activity[].detail
+        redacted_snap = _redact_collector_snapshot(self.ctx, col.activity_snapshot())
+        self.assertNotIn("super-secret-gpu-token-value", str(redacted_snap))
+
+        # 2. Concurrent wait_job callers must NOT receive duplicated N^2 heartbeats
+        jm = JobManager(heartbeat_interval=0.1)
+        gate = asyncio.Event()
+
+        async def _hold_runner(job: Job) -> dict:
+            job.started_event.set()
+            await gate.wait()
+            return {"status": "completed"}
+
+        try:
+            started = await jm.start_and_await(
+                kind="run", metadata={}, runner=_hold_runner, timeout_seconds=0.05, async_mode=True
+            )
+            hb1: list[str] = []
+            hb2: list[str] = []
+
+            async def _p1(_p: float, _t: float | None, m: str) -> None:
+                hb1.append(m)
+
+            async def _p2(_p: float, _t: float | None, m: str) -> None:
+                hb2.append(m)
+
+            await asyncio.gather(
+                jm.wait_job(started["job_id"], timeout_seconds=0.25, progress_sender=_p1),
+                jm.wait_job(started["job_id"], timeout_seconds=0.25, progress_sender=_p2),
+            )
+            # In 0.25s at 0.1s interval, each waiter gets 2 heartbeats (not 4 from cross-broadcast)
+            self.assertLessEqual(len(hb1), 2, f"Duplicate heartbeats sent to waiter 1: {hb1}")
+            self.assertLessEqual(len(hb2), 2, f"Duplicate heartbeats sent to waiter 2: {hb2}")
+            self.assertGreaterEqual(len(hb1), 1)
+            self.assertGreaterEqual(len(hb2), 1)
+        finally:
+            gate.set()
+            await jm.shutdown_all()
+
+        # 3. MCPProtocol._send_progress redacts secrets from progress notifications
+        redacted_notifs: list[dict] = []
+
+        async def _capture(m: dict) -> None:
+            redacted_notifs.append(m)
+
+        secret_mock = self._test_parent / "secret-progress-codex"
+        secret_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    rid, m = msg['id'], msg.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'id': rid, 'result': {'serverInfo': {'name': 's'}}}), flush=True)\n"
+            "    elif m == 'thread/start':\n"
+            "        print(json.dumps({'id': rid, 'result': {'thread': {'id': 'ts1'}}}), flush=True)\n"
+            "    elif m == 'turn/start':\n"
+            "        print(json.dumps({'id': rid, 'result': {'turn': {'id': 'tu1', 'status': 'inProgress'}}}), flush=True)\n"
+            "        print(json.dumps({'method': 'item/started', 'params': {'threadId': 'ts1', 'turnId': 'tu1', 'item': {'id': 'cmd1', 'type': 'commandExecution', 'command': 'curl -H super-secret-gpu-token-value'}}}), flush=True)\n"
+            "        print(json.dumps({'method': 'item/completed', 'params': {'threadId': 'ts1', 'turnId': 'tu1', 'item': {'id': 'a1', 'type': 'agentMessage', 'text': 'OK'}}}), flush=True)\n"
+            "        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': 'ts1', 'turnId': 'tu1', 'turn': {'id': 'tu1', 'status': 'completed'}}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        secret_mock.chmod(0o755)
+        pool_s = AppServerPool(secret_mock)
+        jobs_s = JobManager()
+        ctx_s = RuntimeContext(
+            icodex_root=REPO_ROOT,
+            shared_dir=self.shared_dir,
+            homes_dir=self.homes_dir,
+            codex_bin=secret_mock,
+            startup_cwd=self.workspace,
+            security=SecurityConfig(max_sandbox="workspace-write", allowed_roots=(self.workspace,)),
+            pool=pool_s,
+            jobs=jobs_s,
+            base_env={"PATH": os.environ.get("PATH", ""), "CUSTOM_API_SECRET": "super-secret-gpu-token-value"},
+        )
+        proto_s = MCPProtocol(ctx_s)
+        try:
+            resp_s = await proto_s.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 93,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icodex_run",
+                        "arguments": {"prompt": "test", "cwd": str(self.workspace)},
+                        "_meta": {"progressToken": "pt-sec"},
+                    },
+                },
+                send_notification=_capture,
+            )
+            sc_s = resp_s["result"]["structuredContent"]
+            self.assertEqual(sc_s["status"], "completed")
+            snap_s = jobs_s.get(sc_s["job_id"]).to_snapshot()  # type: ignore[union-attr]
+            self.assertNotIn("super-secret-gpu-token-value", json.dumps(redacted_notifs))
+            self.assertNotIn("super-secret-gpu-token-value", json.dumps(snap_s))
+        finally:
+            await jobs_s.shutdown_all()
+            await pool_s.close_all()
+
+    async def test_reconciliation_not_loaded_empty_and_review_null_root_turn_id(self) -> None:
+        # 1. notLoaded with empty output must fail (thread_not_loaded), NOT silently complete
+        async def _rec_not_loaded(tid: str) -> dict:
+            return {"id": tid, "status": {"type": "notLoaded"}, "turns": []}
+
+        c_nl = TurnCollector(
+            thread_id="t-nl",
+            turn_id="u-nl",
+            reconcile_fn=_rec_not_loaded,
+            reconcile_grace_seconds=0.05,
+        )
+        c_nl.handle_notification("turn/started", {"threadId": "t-nl", "turn": {"id": "u-nl"}})
+        c_nl.handle_notification("thread/status/changed", {"threadId": "t-nl", "status": {"type": "notLoaded"}})
+        await asyncio.wait_for(c_nl.done.wait(), timeout=2.0)
+        self.assertEqual((c_nl.terminal_turn or {}).get("status"), "failed")
+        self.assertEqual(((c_nl.terminal_turn or {}).get("error") or {}).get("code"), "thread_not_loaded")
+
+        # 2. Persistent thread returning unrelated prior turns + zero collected output must fail
+        async def _rec_unmatched_turns(tid: str) -> dict:
+            return {"id": tid, "status": {"type": "idle"}, "turns": [{"id": "old-turn", "status": "completed", "items": []}]}
+
+        c_um = TurnCollector(
+            thread_id="t-um",
+            turn_id="u-new",
+            reconcile_fn=_rec_unmatched_turns,
+            reconcile_grace_seconds=0.05,
+        )
+        c_um.handle_notification("turn/started", {"threadId": "t-um", "turn": {"id": "u-new"}})
+        c_um.handle_notification("thread/status/changed", {"threadId": "t-um", "status": {"type": "idle"}})
+        await asyncio.wait_for(c_um.done.wait(), timeout=2.0)
+        self.assertEqual((c_um.terminal_turn or {}).get("status"), "failed")
+
+        # 3. Review TurnCollector with accept_first_started_turn=True adopts child turn even when rootTurnId is null
+        c_rev = TurnCollector(
+            thread_id="t-rev-null",
+            turn_id="root-null-1",
+            accept_first_started_turn=True,
+        )
+        c_rev.handle_notification("turn/started", {"threadId": "t-rev-null", "turn": {"id": "child-null-1", "rootTurnId": None}})
+        c_rev.handle_notification("item/completed", {"threadId": "t-rev-null", "turnId": "child-null-1", "item": {"id": "ex1", "type": "exitedReviewMode", "review": "Null root review ok"}})
+        self.assertEqual(c_rev.partial_text_length, len("Null root review ok"))
+        c_rev.handle_notification("turn/completed", {"threadId": "t-rev-null", "turnId": "child-null-1", "turn": {"id": "child-null-1", "status": "completed"}})
+        self.assertTrue(c_rev.done.is_set())
+        self.assertEqual(c_rev.active_turn_id, "child-null-1")
+        self.assertEqual(c_rev.final_text, "Null root review ok")
+
+    async def test_exec_direct_cancel_worktree_mid_create_cancel_and_nonfinite_lock(self) -> None:
+        import fcntl
+        from homes import _file_lock
+        import tools as tools_mod
+
+        # 1. Non-finite ICODEX_MCP_HOME_LOCK_TIMEOUT falls back to bounded timeout (not inf)
+        import homes as homes_mod
+        lock_file = self._test_parent / "nonfinite.lock"
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        old_env_lock = os.environ.get("ICODEX_MCP_HOME_LOCK_TIMEOUT")
+        old_default_lock = homes_mod._DEFAULT_FILE_LOCK_TIMEOUT
+        homes_mod._DEFAULT_FILE_LOCK_TIMEOUT = 0.12
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.assertRaises(PolicyError) as err_inf:
+                with _file_lock(lock_file, timeout=float("inf")):
+                    pass
+            os.environ["ICODEX_MCP_HOME_LOCK_TIMEOUT"] = "inf"
+            with self.assertRaises(PolicyError) as err_env_inf:
+                with _file_lock(lock_file):
+                    pass
+            os.environ["ICODEX_MCP_HOME_LOCK_TIMEOUT"] = "nan"
+            with self.assertRaises(PolicyError) as err_nan:
+                with _file_lock(lock_file):
+                    pass
+            self.assertEqual(err_inf.exception.code, "home_lock_timeout")
+            self.assertEqual(err_env_inf.exception.code, "home_lock_timeout")
+            self.assertEqual(err_nan.exception.code, "home_lock_timeout")
+        finally:
+            homes_mod._DEFAULT_FILE_LOCK_TIMEOUT = old_default_lock
+            if old_env_lock is None:
+                os.environ.pop("ICODEX_MCP_HOME_LOCK_TIMEOUT", None)
+            else:
+                os.environ["ICODEX_MCP_HOME_LOCK_TIMEOUT"] = old_env_lock
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # 2. Direct task cancellation on handle_icodex_exec_command invokes command/exec/terminate
+        #    and default timeout_ms clamped by smaller max_wait_timeout reports timeout_clamped=True
+        term_log = self._test_parent / "direct-cancel-term.log"
+        direct_mock = self._test_parent / "direct-cancel-codex"
+        direct_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, threading, time\n"
+            f"TERM_LOG = {str(term_log)!r}\n"
+            "wlock = threading.Lock()\n"
+            "def send(o):\n"
+            "    with wlock:\n"
+            "        sys.stdout.write(json.dumps(o) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    rid, m, p = msg['id'], msg.get('method'), msg.get('params') or {}\n"
+            "    if m == 'initialize':\n"
+            "        send({'id': rid, 'result': {'serverInfo': {'name': 'dc'}}})\n"
+            "    elif m == 'command/exec':\n"
+            "        if (p.get('command') or [''])[0] == 'HANG':\n"
+            "            threading.Thread(target=lambda r=rid: (time.sleep(10), send({'id': r, 'result': {'exitCode': 0, 'stdout': '', 'stderr': ''}})), daemon=True).start()\n"
+            "        else:\n"
+            "            send({'id': rid, 'result': {'exitCode': 0, 'stdout': json.dumps({'timeoutMs': p.get('timeoutMs')}), 'stderr': ''}})\n"
+            "    elif m == 'command/exec/terminate':\n"
+            "        with open(TERM_LOG, 'a', encoding='utf-8') as f:\n"
+            "            f.write(str(p.get('processId')) + '\\n')\n"
+            "        send({'id': rid, 'result': {}})\n",
+            encoding="utf-8",
+        )
+        direct_mock.chmod(0o755)
+        pool_d = AppServerPool(direct_mock)
+        jobs_d = JobManager()
+        ctx_d = RuntimeContext(
+            icodex_root=REPO_ROOT,
+            shared_dir=self.shared_dir,
+            homes_dir=self.homes_dir,
+            codex_bin=direct_mock,
+            startup_cwd=self.workspace,
+            security=SecurityConfig(max_sandbox="workspace-write", allowed_roots=(self.workspace,)),
+            pool=pool_d,
+            jobs=jobs_d,
+            base_env={"PATH": os.environ.get("PATH", "")},
+            max_wait_timeout=0.5,
+        )
+        try:
+            # Default timeout_ms (omitted) clamped by max_wait_timeout=0.5 -> timeout_clamped=True & timeoutMs=500
+            sc_def = await tools_mod.handle_icodex_exec_command(
+                ctx_d, {"command": ["echo", "ok"], "cwd": str(self.workspace)}
+            )
+            self.assertTrue(sc_def["timeout_clamped"])
+            self.assertEqual(sc_def["effective_timeout_seconds"], 0.5)
+            self.assertEqual(json.loads(sc_def["stdout"])["timeoutMs"], 500)
+
+            # Direct task.cancel() (e.g. BrokenPipeError shutdown without notifications/cancelled) terminates child
+            t_exec = asyncio.create_task(
+                tools_mod.handle_icodex_exec_command(
+                    ctx_d, {"command": ["HANG"], "cwd": str(self.workspace)}
+                )
+            )
+            await asyncio.sleep(0.15)
+            t_exec.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_exec
+            self.assertTrue(term_log.is_file(), "Direct task cancellation must call command/exec/terminate")
+        finally:
+            await jobs_d.shutdown_all()
+            await pool_d.close_all()
+
+        # 3. Cancelling icodex_run(worktree=True, keep_worktree=False) mid-_create_git_worktree cleans up created worktree
+        entered_create = asyncio.Event()
+        removed_calls: list[tuple[Path, Path, str]] = []
+        loop = asyncio.get_running_loop()
+        orig_create = tools_mod._create_git_worktree
+        orig_remove = tools_mod._remove_git_worktree
+
+        def _fake_slow_create(cwd: Path, branch: str | None, allowed_roots: tuple[Path, ...]):
+            loop.call_soon_threadsafe(entered_create.set)
+            time.sleep(0.25)
+            return cwd, cwd / "fake-wt", "fake-branch"
+
+        def _fake_remove(repo_root: Path, wt_path: Path, wt_branch: str) -> None:
+            removed_calls.append((repo_root, wt_path, wt_branch))
+
+        tools_mod._create_git_worktree = _fake_slow_create
+        tools_mod._remove_git_worktree = _fake_remove
+        try:
+            run_task = asyncio.create_task(
+                tools_mod.handle_icodex_run(
+                    self.ctx,
+                    {
+                        "prompt": "hi",
+                        "cwd": str(self.workspace),
+                        "worktree": True,
+                        "keep_worktree": False,
+                        "async_mode": True,
+                    },
+                )
+            )
+            await asyncio.wait_for(entered_create.wait(), timeout=2.0)
+            # Find the created job and cancel it while _create_git_worktree is still running in thread
+            running_jobs = [j for j in self.ctx.jobs.list_jobs() if j["status"] == "running"]
+            self.assertTrue(running_jobs)
+            await self.ctx.jobs.cancel_job(running_jobs[0]["job_id"])
+            await asyncio.wait_for(run_task, timeout=2.0)
+            # Wait for background thread to finish _fake_slow_create and run cleanup
+            for _ in range(30):
+                if removed_calls:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(len(removed_calls), 1, "Mid-creation cancelled worktree must be cleaned up")
+            self.assertEqual(removed_calls[0][2], "fake-branch")
+        finally:
+            tools_mod._create_git_worktree = orig_create
+            tools_mod._remove_git_worktree = orig_remove
 
 
 if __name__ == "__main__":
