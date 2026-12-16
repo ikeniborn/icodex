@@ -1,0 +1,58 @@
+"""Synthetic Skill events test hook capability, not native dispatch."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class FlowGate(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+
+    def send(self, code=0, **fields):
+        event = dict(session_id="one", cwd="/project", hook_event_name="PreToolUse",
+                     tool_name="Skill", tool_input={"skill": "flow-03-dev"})
+        if "prompt" in fields:
+            event["hook_event_name"] = "UserPromptSubmit"
+        event.update(fields)
+        result = subprocess.run(
+            [sys.executable, ".codex-isolated/hooks/flow-gate.py"],
+            input=json.dumps(event), text=True, capture_output=True,
+            env=dict(os.environ, CODEX_HOME=str(self.home)))
+        self.assertEqual(result.returncode, code, result.stderr)
+        if code:
+            self.assertIn("flow-02-review", result.stderr)
+
+    def test_request(self):
+        self.send(prompt="$flow-02-review private-text")
+        for path in self.home.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("private-text", path.read_text())
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+        self.send(tool_input={"skill": "flow-02-review"})
+        self.send(tool_name="Read")
+        self.send(session_id="two")
+        self.send(2)
+        self.send(cwd="/elsewhere")
+        self.send()
+
+    def test_topic(self):
+        self.send(prompt="$flow-02-review", topic="alpha")
+        self.send(2, topic="alpha")
+        self.send(topic="beta")
+        self.send(topic="alpha")
+
+    def test_replacement(self):
+        for prompt in ('"$flow-02-review"', "example $flow-02-review", "ok", "$flow-02-review-extra"):
+            self.send(prompt="$flow-02-review")
+            self.send(prompt=prompt)
+            self.send()
+
+
+if __name__ == "__main__":
+    unittest.main()

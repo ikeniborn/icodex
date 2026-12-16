@@ -35,7 +35,11 @@ closure() {
   stage flow-07-done 'DEV-only' 'DEV Deployed' 'skip 04' 'PROD Ready' 'mandatory goals' 'empty spool' 'task-page lint' Closed
 }
 
-for check in review delivery closure; do
+hooks() {
+  python3 tests/test_flow_gate.py
+}
+
+for check in review delivery closure hooks; do
   if [[ ${1:-$check} == "$check" ]]; then
     "$check"
     ran=yes
