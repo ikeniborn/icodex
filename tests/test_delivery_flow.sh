@@ -47,7 +47,12 @@ routing() {
   grep -E '^([1-5]\. (Answer conversational|Restore the recorded|Resolve conflicting|Honor explicit|Use Flow))' "$rules" | cut -c1 | paste -sd, | grep -Fxq '1,2,3,4,5'
 }
 
-for check in review delivery closure hooks routing; do
+usage() {
+  grep -Fq '$flow-01-task' README.md
+  grep -Fq '$flow-07-done' README.md
+}
+
+for check in review delivery closure hooks routing usage; do
   if [[ ${1:-$check} == "$check" ]]; then
     "$check"
     ran=yes

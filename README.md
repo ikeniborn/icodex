@@ -16,7 +16,26 @@ spec discussion and approval gates. The reference lives under
 `.codex-isolated/skills/fix-intent/references/full-interface-design.md`; `direct` and
 `chain/execute` do not use it. Its incremental benefit remains under evaluation.
 
-Workflow routing has two recommended entries: `direct` and `chain`.
+New development tasks start in Flow. Enter a native skill name at the start of a Codex prompt.
+Each stage stops after its result. Request the next stage explicitly when its prerequisites hold.
+
+| Request | Purpose |
+|---|---|
+| `$flow-01-task` | Define measurable goals, implement and prepare an open review. |
+| `$flow-02-review` | Review the exact revision and verify fixes. |
+| `$flow-03-dev` | Merge through review and verify DEV delivery. |
+| `$flow-04-dev-test` | Accept DEV behavior and prepare the PROD runbook. |
+| `$flow-05-prod` | Release the accepted artifact and check stability. |
+| `$flow-06-prod-test` | Audit PROD health and measure business effects separately. |
+| `$flow-07-done` | Reconcile the authorized scope and close the topic. |
+
+For DEV-only closure, request 07 after DEV acceptance or explicitly authorize skipping 04 after verified DEV delivery.
+A stage request grants no permission to push, open reviews, merge, deploy, roll back, publish or take irreversible actions.
+Approve each action for its target and version. The parent checks the ledger even when hooks cannot identify skill calls.
+On resume, the recorded workflow and unfinished stage apply. Ordinary replies cannot advance a stage.
+If legacy state is unclear, clarify it before continuing.
+
+For a new task, you can explicitly select direct (including `@topic`), chain or LoEn.
 Use direct for bounded work. Chain requires approval and a checked intent.
 After intent validation, `execute` is the default; `full` needs both a design-risk category and a named unresolved design decision.
 Only full loads design and planning procedures. Use `git-workflow` to finish a chain.
@@ -66,7 +85,7 @@ High-risk security, migration, concurrency, and data-integrity checks are never 
 
 ## Task tracking
 
-One canonical topic maps to `reference/tasks/<topic>`. Every direct, chain, and LoEn
+One canonical topic maps to `reference/tasks/<topic>`. Every Flow, direct, chain, and LoEn
 task, including read-only analysis, requires that task page. Conversational explanations based only on supplied text are exempt when they involve no project investigation, change, status report, or new project conclusion. The parent agent is the
 sole writer; subagents return structured evidence only. On an MCP outage, execution
 may continue: an MCP outage writes redacted local delivery-spool evidence and keeps
