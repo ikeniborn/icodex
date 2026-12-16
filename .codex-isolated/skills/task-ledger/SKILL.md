@@ -1,13 +1,13 @@
 ---
 name: task-ledger
-description: Use when starting, updating, delegating, completing, or reporting a direct, chain, or LoEn project task that needs authoritative iwiki lifecycle state.
+description: Use when starting, updating, delegating, completing, or reporting a Flow, direct, chain, or LoEn project task that needs authoritative iwiki lifecycle state.
 ---
 
 # Task Ledger
 
 Find task records with `wiki_search(query=topic, lifecycle="all", tags=["task"])`. Keep the task lifecycle in the page body distinct from document status.
 
-Track every direct, chain, and LoEn task, including read-only work. The parent agent is the sole writer; task state lives on iwiki, never in a repository ledger.
+Track every Flow, direct, chain, and LoEn task, including read-only work. The parent agent is the sole writer; task state lives on iwiki, never in a repository ledger.
 
 
 ## Call economy
@@ -51,7 +51,7 @@ If iwiki is connected but the project domain is absent, the task page cannot be 
 
 Lifecycle: `in-progress`, `blocked`, `completion-pending`, `done`. Material event kinds: `open`, `route`, `dispatch`, `return`, `decision`, `blocker`, `verification`, `gate`, `close`; append them chronologically, not every tool call.
 
-`Current State` records topic, route, lifecycle, opened, closed (when done), parent, and pending-delivery. `TODO` is workflow-specific and must not impose chain stages on direct or LoEn work.
+`Current State` records topic, route, lifecycle, opened, closed (when done), parent, and pending-delivery. `TODO` is workflow-specific and must not impose chain stages on Flow, direct or LoEn work.
 
 Input schema is exactly `{kind, occurred_at, actor, summary, evidence}`; persisted event schema adds canonical `evidence_hash` and `event_id`. Evidence is `{paths, checks, hashes}`. Paths are repository-relative; checks contain only name, passed/failed status, and integer exit code; hashes are lowercase hex. Never record credentials, environment values, auth files, or raw command output.
 
