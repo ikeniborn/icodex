@@ -30,7 +30,12 @@ delivery() {
   stage flow-05-prod 'PROD Ready' 'PROD: Success' 'Rolled Back' Failed 'Not Verified' 'explicit approval'
 }
 
-for check in review delivery; do
+closure() {
+  stage flow-06-prod-test 'PROD: Success' 'Audit: Passed' Failed 'Not Verified' 'Effect: Achieved' 'Partially Achieved' 'Not Achieved'
+  stage flow-07-done 'DEV-only' 'DEV Deployed' 'skip 04' 'PROD Ready' 'mandatory goals' 'empty spool' 'task-page lint' Closed
+}
+
+for check in review delivery closure; do
   if [[ ${1:-$check} == "$check" ]]; then
     "$check"
     ran=yes
