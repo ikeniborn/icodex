@@ -39,7 +39,15 @@ hooks() {
   python3 tests/test_flow_gate.py
 }
 
-for check in review delivery closure hooks; do
+routing() {
+  local rules=.codex-isolated/AGENTS.md
+  grep -Fq 'Use Flow by default for new development tasks.' "$rules"
+  grep -Fq '$flow-01-task' "$rules"
+  if grep -Fq 'Use direct by default' "$rules"; then return 1; fi
+  grep -E '^([1-5]\. (Answer conversational|Restore the recorded|Resolve conflicting|Honor explicit|Use Flow))' "$rules" | cut -c1 | paste -sd, | grep -Fxq '1,2,3,4,5'
+}
+
+for check in review delivery closure hooks routing; do
   if [[ ${1:-$check} == "$check" ]]; then
     "$check"
     ran=yes
