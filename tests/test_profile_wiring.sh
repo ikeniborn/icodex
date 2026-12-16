@@ -219,6 +219,10 @@ before_hash="$(sha256sum "$hooks_file" | awk '{print $1}')"
 ensure_profile_wiring
 after_hash="$(sha256sum "$hooks_file" | awk '{print $1}')"
 assert_eq "profile wiring idempotent full bytes" "$before_hash" "$after_hash"
+for event in UserPromptSubmit PreToolUse; do
+  count=$(jq -r --arg event "$event" '[.hooks[$event][].hooks[] | select(.command | contains("flow-gate.py"))] | length' "$hooks_file")
+  assert_eq "unique Flow hook for $event" "1" "$count"
+done
 assert_eq "profile command remains unique" "1" "$(grep -c 'profile-transition.py' "$hooks_file")"
 assert_contains "actual caveman hook preserved" "$(cat "$hooks_file")" "caveman-hook.py"
 assert_contains "actual chain gate preserved" "$(cat "$hooks_file")" "chain-gate.py"

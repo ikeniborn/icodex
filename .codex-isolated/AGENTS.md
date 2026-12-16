@@ -27,7 +27,7 @@ These rules apply to instruction text. They do not change the language or conver
 | Confirmation | A question used to obtain or clarify approval. |
 | Accepted recommendation | A recommendation that the user has approved. |
 | Gate | A condition that must be satisfied before the specified action. |
-| Workflow route | `direct` or `chain`. |
+| Workflow route | Flow, `direct`, `chain` or LoEn. |
 | Trusted binding | The complete configured project scope, accepted by the server and verified through `wiki_status`. Hosted bindings also require `binding_source: session`. |
 | Binding mismatch | A rejected or defaulted binding, an unexpected session identity, or a substituted project primary. |
 | Unaccepted policy mismatch | A configured policy that was not carried or is inconsistent with status after applying hosted precedence. A valid hosted override is accepted. |
@@ -553,8 +553,11 @@ Create the worktree before writing a profile, intent, or other repository artifa
 
 ## Workflow Route Selection
 
-Use direct by default for bounded work. Select the workflow before loading a specialized procedure.
-Reuse the existing task page and worktree when resuming the same topic.
+Select the workflow before loading a specialized procedure.
+Reuse the existing task page when resuming the same topic.
+Reuse the verified worktree only while its PR/MR remains unmerged.
+After a confirmed merge, run guarded cleanup. Resume delivery from the ledger and verified artifact identity.
+For new repository work after a merge, create a fresh branch and worktree from the updated base.
 A skill invocation never changes the route.
 
 Before selecting a workflow, perform bounded routing discovery from only the request and
@@ -565,6 +568,20 @@ task-specific analysis or durable work.
 
 ### Select the workflow route
 
+1. Answer conversational questions without creating a topic. For project work, resolve the binding and task page first.
+2. Restore the recorded workflow and stage for an existing topic. Clarify missing legacy state before proceeding.
+   Resume only unfinished work. Never replay a completed operation. Preserve chain approvals and active loop checks.
+3. Resolve conflicting requests with the user before switching workflows.
+4. Honor explicit direct, chain or LoEn selection for new tasks. Preserve the `@topic` direct entry.
+5. Use Flow by default for new development tasks. Enter `$flow-01-task` after worktree isolation.
+   Reject later stages without qualifying evidence. Check each request against the ledger even when hooks lack context.
+   Keep ordinary replies within the active stage. After a confirmed result, report it and stop.
+   Require an explicit user request for another stage, including a return for fixes.
+   Apply the shared Flow gates and preserve task-ledger, GWT and git-workflow requirements.
+
+### Direct and chain recommendations
+
+For work outside Flow and LoEn, apply the following recommendations.
 Absence of evidence is not evidence for chain. Recommend **direct** when discovery shows
 the request or diagnosis is bounded, no chain trigger is evidenced, and a verification
 or next discovery step is known. Unknown defect cause alone starts scoped debugging, not
@@ -606,7 +623,7 @@ Use scoped debugging, tests, verification and review on demand.
 If direct scope crosses a chain trigger, stop and recommend chain.
 
 ```text
-Workflow recommendation: direct | chain
+Workflow recommendation: Flow | direct | chain | LoEn
 Continuation after intent: execute | full | n/a
 Evidence: <bounded facts or qualifying trigger>
 Intent required: yes | no
