@@ -14,6 +14,7 @@ stage() {
 }
 
 review() {
+  grep -Fq "stage, attempt and operation" "$ref"
   stage flow-01-task 'open PR/MR' 'Review Ready' 'Review Not Ready'
   stage flow-02-review 'Review Ready' 'DEV Ready' 'DEV Not Ready'
   diff -u - <(grep -E '^\| (Critical|High|Medium|Low) ' "$ref") <<'ROWS'
@@ -27,7 +28,7 @@ ROWS
 delivery() {
   stage flow-03-dev 'DEV Ready' 'DEV Deployed' 'DEV Deploy Failed' 'explicit approval'
   stage flow-04-dev-test 'DEV Deployed' 'PROD Ready' 'Not Ready' 'explicit approval'
-  stage flow-05-prod 'PROD Ready' 'PROD: Success' 'Rolled Back' Failed 'Not Verified' 'explicit approval'
+  stage flow-05-prod 'separate release PR/MR' 'Never move an existing tag' 'PROD Ready' 'PROD: Success' 'Rolled Back' Failed 'Not Verified' 'explicit approval'
 }
 
 closure() {

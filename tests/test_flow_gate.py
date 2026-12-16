@@ -28,6 +28,15 @@ class FlowGate(unittest.TestCase):
         if code:
             self.assertIn("flow-02-review", result.stderr)
 
+    def test_question_does_not_select_stage(self):
+        self.send(prompt="$flow-02-review — это пример, что делает команда?")
+        self.send()
+
+    def test_scope_change_via_other_skill(self):
+        self.send(prompt="$flow-02-review")
+        self.send(cwd="/other", tool_input={"skill": "other"})
+        self.send()
+
     def test_request(self):
         self.send(prompt="$flow-02-review private-text")
         for path in self.home.rglob("*"):
