@@ -29,7 +29,7 @@ if [[ -f "$agents" ]]; then
   assert_contains "LoEn state path" "$agents_body" "\`docs/loen/<topic>/\`"
   assert_contains "topic rule is controllable-artifact scoped" "$agents_body" "workflow artifacts the agent can control"
   assert_contains "topic rule includes LoEn topic directory" "$agents_body" "LoEn topic directory, for LoEn loop work"
-  assert_contains "workflow has two recommended routes" "$agents_body" 'Workflow recommendation: direct | chain'
+  assert_contains "workflow includes Flow and explicit alternatives" "$agents_body" 'Workflow recommendation: Flow | direct | chain | LoEn'
   assert_contains "workflow requires routing discovery" "$flat_agents_body" 'Before selecting a workflow, perform bounded routing discovery'
   assert_contains "missing evidence does not select chain" "$flat_agents_body" 'Absence of evidence is not evidence for chain'
   assert_contains "chain branches after intent" "$agents_body" 'Continuation after intent: execute | full | n/a'
@@ -79,12 +79,12 @@ if [[ -f "$readme" ]]; then
   assert_contains "README workflow boundaries section" "$readme_body" "## Workflow boundaries"
   assert_contains "README separates LoEn and Superpowers" "$readme_body" "IDD->SDD/Superpowers and LoEn are separate workflow systems"
   assert_contains "README LoEn no Superpowers requirement" "$flat_readme_body" "a LoEn loop does not require \`fix-intent\`, \`superpowers:*\`, or"
-  assert_contains "README documents two recommended workflow routes" "$flat_readme_body" 'Workflow routing has two recommended entries: `direct` and `chain`.'
+  assert_contains "README documents the Flow default" "$flat_readme_body" 'New development tasks start in Flow.'
   assert_contains "README documents chain continuation" "$flat_readme_body" '`execute` is the default; `full` needs both a design-risk category and a named unresolved design decision.'
   assert_contains "README documents state-based verification" "$flat_readme_body" 'Verification evidence is tied to relevant inputs and an exact code-state fingerprint, not to a conversation turn.'
   assert_contains "README documents one final full suite" "$flat_readme_body" 'run the full suite once on the final stable state'
   assert_contains "README documents canonical wiki task page" "$flat_readme_body" 'One canonical topic maps to `reference/tasks/<topic>`.'
-  assert_contains "README documents direct and read-only task pages" "$flat_readme_body" 'Every direct, chain, and LoEn task, including read-only analysis, requires that task page.'
+  assert_contains "README documents direct and read-only task pages" "$flat_readme_body" 'Every Flow, direct, chain, and LoEn task, including read-only analysis, requires that task page.'
   assert_contains "README documents parent-only task writes" "$flat_readme_body" 'The parent agent is the sole writer; subagents return structured evidence only.'
   assert_contains "README documents completion pending outage" "$flat_readme_body" 'an MCP outage writes redacted local delivery-spool evidence and keeps lifecycle `completion-pending`.'
   assert_contains "README documents wiki-only status" "$flat_readme_body" 'Task-tagged wiki pages are the only current task-status index.'
@@ -98,12 +98,12 @@ if [[ -f "$readme_ru" ]]; then
   assert_contains "Russian README workflow boundaries section" "$readme_ru_body" "## Границы workflow"
   assert_contains "Russian README separates LoEn and Superpowers" "$readme_ru_body" "IDD -> SDD/Superpowers и LoEn — отдельные workflow"
   assert_contains "Russian README LoEn no Superpowers requirement" "$readme_ru_body" "активный LoEn loop сам по себе не требует \`fix-intent\`, \`superpowers:*\` или"
-  assert_contains "Russian README documents two recommended workflow routes" "$readme_ru_body" 'Маршрутизация workflow рекомендует два входа: `direct` и `chain`.'
+  assert_contains "Russian README documents the Flow default" "$readme_ru_body" 'Новые задачи разработки по умолчанию запускают Flow.'
   assert_contains "Russian README documents chain continuation" "$readme_ru_body" '`execute` выбирается по умолчанию; для `full` одновременно нужны категория design-risk и явно названное нерешённое design decision.'
   assert_contains "Russian README documents state-based verification" "$flat_readme_ru_body" 'Verification evidence привязывается к релевантным входам и точному fingerprint состояния кода, а не к сообщению в диалоге.'
   assert_contains "Russian README documents one final full suite" "$flat_readme_ru_body" 'запускают full suite один раз на финальном стабильном состоянии'
   assert_contains "Russian README documents canonical wiki task page" "$flat_readme_ru_body" 'Один canonical topic соответствует `reference/tasks/<topic>`.'
-  assert_contains "Russian README documents direct and read-only task pages" "$flat_readme_ru_body" 'Каждая задача direct, chain или LoEn, включая read-only analysis, требует эту страницу.'
+  assert_contains "Russian README documents direct and read-only task pages" "$flat_readme_ru_body" 'Каждая задача Flow, direct, chain или LoEn, включая read-only analysis, требует эту страницу.'
   assert_contains "Russian README documents parent-only task writes" "$flat_readme_ru_body" 'Только parent agent пишет состояние; subagent возвращает лишь structured evidence.'
   assert_contains "Russian README documents completion pending outage" "$flat_readme_ru_body" 'outage MCP записывает redacted evidence в локальный delivery spool и сохраняет lifecycle `completion-pending`.'
   assert_contains "Russian README documents wiki-only status" "$flat_readme_ru_body" 'Task-tagged wiki pages — единственный текущий индекс статуса задач.'
