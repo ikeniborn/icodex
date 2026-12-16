@@ -22,7 +22,7 @@ Use the existing task page and its five sections. Preserve unrelated fields and 
 | Evidence | Business goals, observed results, issue register, approval scope, checks, fingerprints and delivery links |
 | Changelog | Links to the first and active history segments |
 
-Keep up to 20 events per linked segment. Record decisions, failures and gate results with stable event keys. Preserve iclaude slice identifiers. Save evidence and history before confirming the result in Current State. On interruption, reconcile all three records before retrying. An incomplete write cannot authorize the next stage.
+Keep up to 20 events per linked segment. Record decisions, failures and gate results with stable event keys. In iclaude, preserve its slice identifiers. Save evidence and history before confirming the result in Current State. On interruption, reconcile all three records before retrying. An incomplete write cannot authorize the next stage.
 
 Use the current revision and section hash before each section mutation. On conflict, reread and reconcile once. Before recording success, confirm that the topic, active stage and revision still match the evidence. Stop on another conflict or a contradictory decision. On outage, retain redacted evidence in the existing spool and mark completion-pending. Restore the exact binding, replay missing events in order, verify persistence and acknowledge only confirmed entries. Recheck the delivered version before resuming. Never replay a deployment during recovery.
 
@@ -45,8 +45,8 @@ Carry the expected effect from 01 through review and DEV delivery. From 04 throu
 
 ## Enforce human checkpoints
 
-The parent may investigate, implement, test, commit locally and maintain authorized task records. Use a read-only consultant only in 01 before selecting a solution. Separate consultation from operator sessions. Use icodex-mcp or iclaude-mcp only where available, permitted and appropriate. Operators may gather reproducible facts and perform scoped mechanical work. Keep secrets, live access, approvals, risk judgments and verdicts with the parent. Verify operator output. If a consultant or operator is unavailable, perform permitted work locally without retry loops.
+The parent may investigate, implement, test, commit locally and maintain authorized task records. Use a read-only consultant only in 01 before selecting a solution. Separate consultation from operator sessions. Use icodex-mcp or iclaude-mcp only where available, permitted and appropriate. Operators may gather reproducible facts and perform scoped mechanical work. Keep secrets, live access, approvals, risk judgments and verdicts with the parent. Verify operator output independently. Never delegate live actions or secrets. If a consultant or operator is unavailable, perform permitted work locally without retry loops.
 
 Obtain explicit approval for each covered push, PR/MR creation, merge, deployment, rollback, external publication or irreversible operation. Check the target, version and scope before acting. Stage invocation alone grants none of these permissions. If publication is pending in 01, preserve the local work and withhold Review Ready. Stop dependent actions on unclear requirements or failed mandatory checks.
 
-Use a distinct key per topic, stage, attempt and event. Deduplicate by that key before each replay.
+Keep the canonical task_spool.py event_id. Include a stable hash of the non-secret stage and attempt identity in evidence.hashes. Deduplicate by event_id before replay.
