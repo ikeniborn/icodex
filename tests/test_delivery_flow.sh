@@ -24,7 +24,13 @@ review() {
 ROWS
 }
 
-for check in review; do
+delivery() {
+  stage flow-03-dev 'DEV Ready' 'DEV Deployed' 'DEV Deploy Failed' 'explicit approval'
+  stage flow-04-dev-test 'DEV Deployed' 'PROD Ready' 'Not Ready' 'explicit approval'
+  stage flow-05-prod 'PROD Ready' 'PROD: Success' 'Rolled Back' Failed 'Not Verified' 'explicit approval'
+}
+
+for check in review delivery; do
   if [[ ${1:-$check} == "$check" ]]; then
     "$check"
     ran=yes
