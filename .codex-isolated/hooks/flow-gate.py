@@ -26,8 +26,11 @@ def main(event):
         path.unlink(missing_ok=True)
         # Free-form text can be a question. Leave it to the parent.
         words = event.get("prompt", "").split()
-        if len(words) > 1 and (len(words) != 2 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", words[1])):
+        if len(words) > 2:
             return 0
+        if len(words) == 2 and words[1] != event.get("topic"):
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", words[1]):
+                return 0
         if cwd and words and words[0].startswith("$") and words[0][1:] in STAGES:
             root.mkdir(mode=0o700, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as stream:

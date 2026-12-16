@@ -37,6 +37,12 @@ class FlowGate(unittest.TestCase):
         self.send(cwd="/other", tool_input={"skill": "other"})
         self.send()
 
+    def test_single_word_topic(self):
+        self.send(prompt="$flow-02-review billing", topic="billing")
+        self.send(2, topic="billing")
+        self.send(prompt="$flow-02-review example", topic="billing")
+        self.send(topic="billing")
+
     def test_request(self):
         self.send(prompt="$flow-02-review private-text")
         for path in self.home.rglob("*"):
