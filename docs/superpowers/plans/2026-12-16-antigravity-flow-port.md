@@ -1,4 +1,11 @@
 ---
+result_check:
+  verdict: OK
+  source: plan
+  plan_hash: "f6a2b9ac74256d48"
+  last_run: 2026-12-16
+  reviewed: true
+  docs_checked: true
 review:
   plan_hash: f6a2b9ac74256d48
   last_run: '2026-12-16'
