@@ -15,8 +15,10 @@ stage() {
 
 review() {
   grep -Fq "stage, attempt and operation" "$ref"
-  stage flow-01-task 'open PR/MR' 'Review Ready' 'Review Not Ready'
-  stage flow-02-review 'Review Ready' 'DEV Ready' 'DEV Not Ready'
+  grep -Fq "Lite" "$ref"
+  grep -Fq "Full" "$ref"
+  stage flow-01-task 'open PR/MR' 'Review Ready' 'Review Not Ready' 'git rev-list --left-right --count' 'Lifecycle: in-progress'
+  stage flow-02-review 'Review Ready' 'DEV Ready' 'DEV Not Ready' 'backport'
   diff -u - <(grep -E '^\| (Critical|High|Medium|Low) ' "$ref") <<'ROWS'
 | Critical | Critical | Critical | High |
 | High | High | High | Medium |
@@ -26,14 +28,15 @@ ROWS
 }
 
 delivery() {
-  stage flow-03-dev 'DEV Ready' 'DEV Deployed' 'DEV Deploy Failed' 'explicit approval'
-  stage flow-04-dev-test 'DEV Deployed' 'PROD Ready' 'Not Ready' 'explicit approval'
-  stage flow-05-prod 'separate release PR/MR' 'Never move an existing tag' 'PROD Ready' 'PROD: Success' 'Rolled Back' Failed 'Not Verified' 'explicit approval'
+  stage flow-03-dev 'DEV Ready' 'PROD Ready' 'Not Ready' 'DEV-only' 'Closed' 'explicit approval' 'empty spool' 'task-page lint'
+  stage flow-04-prod 'separate release PR/MR' 'Never move an existing tag' 'PROD Ready' 'PROD: Success' 'Rolled Back' Failed 'Not Verified' 'direct' 'backport' 'prod-deploy-only' 'iwiki-local' 'Closed' 'explicit approval'
 }
 
 closure() {
-  stage flow-06-prod-test 'PROD: Success' 'Audit: Passed' Failed 'Not Verified' 'Effect: Achieved' 'Partially Achieved' 'Not Achieved'
-  stage flow-07-done 'DEV-only' 'DEV Deployed' 'skip 04' 'PROD Ready' 'mandatory goals' 'empty spool' 'task-page lint' Closed
+  stage flow-05-audit 'PROD: Success (Audit Pending)' 'Audit: Passed' Failed 'Not Verified' 'Effect: Achieved' 'Partially Achieved' 'Not Achieved' 'mandatory goals' 'empty spool' 'task-page lint' 'iwiki-local' Closed
+  for old in flow-04-dev-test flow-05-prod flow-06-prod-test flow-07-done; do
+    test ! -e "$skills/$old"
+  done
 }
 
 hooks() {
@@ -50,7 +53,8 @@ routing() {
 
 usage() {
   grep -Fq '$flow-01-task' README.md
-  grep -Fq '$flow-07-done' README.md
+  grep -Fq '$flow-04-prod' README.md
+  grep -Fq '$flow-05-audit' README.md
 }
 
 for check in review delivery closure hooks routing usage; do

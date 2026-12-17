@@ -63,10 +63,22 @@ class FlowGate(unittest.TestCase):
         self.send(topic="alpha")
 
     def test_replacement(self):
-        for prompt in ('"$flow-02-review"', "example $flow-02-review", "ok", "$flow-02-review-extra"):
+        for prompt in ('"$flow-02-review"', "example $flow-02-review", "ok", "$flow-02-review-extra", "$flow-07-done"):
             self.send(prompt="$flow-02-review")
             self.send(prompt=prompt)
             self.send()
+
+    def test_five_stage_prod_and_audit(self):
+        self.send(prompt="$flow-04-prod")
+        self.send(tool_input={"skill": "flow-04-prod"})
+        result = subprocess.run(
+            [sys.executable, ".codex-isolated/hooks/flow-gate.py"],
+            input=json.dumps(dict(session_id="one", cwd="/project", hook_event_name="PreToolUse",
+                                  tool_name="Skill", tool_input={"skill": "flow-05-audit"})),
+            text=True, capture_output=True,
+            env=dict(os.environ, CODEX_HOME=str(self.home)))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("flow-04-prod", result.stderr)
 
 
 if __name__ == "__main__":
