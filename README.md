@@ -21,15 +21,14 @@ Each stage stops after its result. Request the next stage explicitly when its pr
 
 | Request | Purpose |
 |---|---|
-| `$flow-01-task` | Define measurable goals, implement and prepare an open review. |
-| `$flow-02-review` | Review the exact revision and verify fixes. |
-| `$flow-03-dev` | Merge through review and verify DEV delivery. |
-| `$flow-04-dev-test` | Accept DEV behavior and prepare the PROD runbook. |
-| `$flow-05-prod` | Release the accepted artifact and check stability. |
-| `$flow-06-prod-test` | Audit PROD health and measure business effects separately. |
-| `$flow-07-done` | Reconcile the authorized scope and close the topic. |
+| `$flow-01-task` | Choose `Lite`/`Full`, run `dev↔master` preflight, implement and prepare an open review. |
+| `$flow-02-review` | Review the exact revision and verify fixes before DEV merge. |
+| `$flow-03-dev` | Merge, deploy and accept on DEV, prepare PROD runbook (or auto-close `DEV-only`). |
+| `$flow-04-prod` | Release to PROD (`direct`/`backport`), verify safely and auto-close (or set `Audit Pending`). |
+| `$flow-05-audit` | Optional post-release PROD effect audit after an observation window and closure. |
 
-For DEV-only closure, request 07 after DEV acceptance or explicitly authorize skipping 04 after verified DEV delivery.
+For `DEV-only` scope, `$flow-03-dev` auto-closes to `Closed` after verified DEV delivery and acceptance.
+For `PROD` scope without a multi-day observation window, `$flow-04-prod` auto-closes to `Closed` on `PROD: Success`.
 A stage request grants no permission to push, open reviews, merge, deploy, roll back, publish or take irreversible actions.
 Approve each action for its target and version. The parent checks the ledger even when hooks cannot identify skill calls.
 On resume, the recorded workflow and unfinished stage apply. Ordinary replies cannot advance a stage.
