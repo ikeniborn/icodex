@@ -21,7 +21,7 @@ Each stage stops after its result. Request the next stage explicitly when its pr
 
 | Request | Purpose |
 |---|---|
-| `$flow-00-research` | Optional read-only problem research (Atlas): cyclic verification of 3–5 hypotheses and task formulation strictly for `$flow-01-task`. |
+| `$flow-00-research` | Optional read-only problem research (Atlas): cyclic verification of a sufficient useful set of hypotheses and task formulation strictly for `$flow-01-task`. |
 | `$flow-01-task` | Choose `Lite`/`Full`, run `dev↔master` preflight, implement and prepare an open review. |
 | `$flow-02-review` | Review the exact revision and verify fixes before DEV merge. |
 | `$flow-03-dev` | Merge, deploy and accept on DEV, prepare PROD runbook (or auto-close `DEV-only`). |
