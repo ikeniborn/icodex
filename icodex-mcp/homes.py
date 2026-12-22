@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import math
 import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -290,16 +292,45 @@ class SearchPolicy:
         return dict(self.framework_env) if self.framework_env else {}
 
 
+_DEFAULT_FILE_LOCK_TIMEOUT = 15.0
+
+
 @contextlib.contextmanager
-def _file_lock(lock_path: Path) -> Iterator[None]:
+def _file_lock(lock_path: Path, *, timeout: float | None = None) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if timeout is None:
+        raw_env = os.environ.get("ICODEX_MCP_HOME_LOCK_TIMEOUT")
+        try:
+            parsed = float(raw_env) if raw_env else _DEFAULT_FILE_LOCK_TIMEOUT
+            effective_timeout = parsed if (math.isfinite(parsed) and parsed > 0) else _DEFAULT_FILE_LOCK_TIMEOUT
+        except ValueError:
+            effective_timeout = _DEFAULT_FILE_LOCK_TIMEOUT
+    else:
+        parsed = float(timeout)
+        effective_timeout = parsed if (math.isfinite(parsed) and parsed > 0) else _DEFAULT_FILE_LOCK_TIMEOUT
+    effective_timeout = max(0.05, effective_timeout)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + effective_timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PolicyError(
+                        "home_lock_timeout",
+                        f"Timed out after {effective_timeout:.2f}s waiting for CODEX_HOME lock: {lock_path}",
+                    )
+                time.sleep(min(0.05, max(0.005, remaining)))
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if acquired:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 

@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from app_server import AppServerClient, AppServerError
+from app_server import AppServerClient, AppServerError, format_progress_notification
 from policy import PolicyError, ValidatedPolicy, load_policy, select_validated_profile
 from state import (
     SelectionTuple,
@@ -50,6 +50,20 @@ TRANSITION_SCHEMA = {
 
 class RunnerError(Exception):
     pass
+
+
+def _emit_profile_progress(event: str, **fields: object) -> None:
+    """Emit opt-in compact single-line progress to stderr when ICODEX_PROFILE_PROGRESS=1."""
+    if os.environ.get("ICODEX_PROFILE_PROGRESS") != "1":
+        return
+    parts = [f"event={event}"]
+    for key, val in fields.items():
+        if val is not None and val != "":
+            cleaned = str(val).replace("\n", " ").strip()
+            if cleaned:
+                parts.append(f"{key}={cleaned}")
+    sys.stderr.write(f"[icodex-profile] {' '.join(parts)}\n")
+    sys.stderr.flush()
 
 
 TOPIC_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
@@ -726,6 +740,7 @@ def _run_one(
         expected_turn_request_id,
         use_pii_base_url=not bool(preset_providers),
     )
+    _emit_profile_progress("task_started", topic=topic, task=task_id, sequence=sequence)
     with AppServerClient(command, config.target_root, env=environment) as client:
         client.request(
             "initialize",
@@ -753,6 +768,14 @@ def _run_one(
                     "effort": effective_effort,
                 }
             selection = _selection_tuple(policy, task_id, selected)
+        _emit_profile_progress(
+            "profile_selected",
+            topic=topic,
+            task=task_id,
+            profile=selection.profile,
+            model=selection.model,
+            effort=selection.effort,
+        )
         thread_params: dict[str, object] = {"cwd": str(config.target_root), "model": selection.model}
         if preset_provider:
             thread_params["modelProvider"] = preset_provider
@@ -794,9 +817,21 @@ def _run_one(
             )
 
         turn_result = client.request("turn/start", params, before_send=before_send)
-        turn = client.wait_for_turn(_turn_id(turn_result))
+        turn_id = _turn_id(turn_result)
+        _emit_profile_progress("turn_started", topic=topic, task=task_id, turn_id=turn_id)
+
+        def _on_turn_notification(method: str, notif_params: dict[str, object]) -> None:
+            formatted = format_progress_notification(method, notif_params)
+            if formatted:
+                _emit_profile_progress("milestone", topic=topic, task=task_id, detail=formatted)
+
+        turn = client.wait_for_turn(
+            turn_id,
+            on_notification=_on_turn_notification if os.environ.get("ICODEX_PROFILE_PROGRESS") == "1" else None,
+        )
 
     transition, summary, evidence = _structured_transition(turn)
+    _emit_profile_progress("task_finished", topic=topic, task=task_id, transition=transition)
     decision = load_decision(state_root, session_id)
     authorized_session: str | None = None
     if decision is not None:

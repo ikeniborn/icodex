@@ -12,6 +12,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,7 +37,7 @@ from homes import (
     resolve_search_policy,
     search_config_summary,
 )
-from jobs import CancelHook, Job, JobManager, ProgressSender
+from jobs import CancelHook, Job, JobManager, LogSender, ProgressSender
 from security import (
     CONTEXT_PROFILES,
     SANDBOX_MODES,
@@ -61,6 +63,108 @@ def _parse_positive_timeout(raw: Any, default: float) -> float:
     if not math.isfinite(val) or val <= 0:
         raise PolicyError("invalid_arguments", "'timeout_seconds' must be a positive finite number")
     return val
+
+
+def _resolve_wait_timeout(ctx: RuntimeContext, raw: Any, default: float) -> tuple[float, bool]:
+    requested = _parse_positive_timeout(raw, default)
+    ceiling = ctx.max_wait_timeout
+    if ceiling > 0 and requested > ceiling:
+        return round(ceiling, 3), True
+    return round(requested, 3), False
+
+
+def _validate_search_override_args(
+    requested_search_mode: str | None,
+    requested_web_search: str | None,
+) -> None:
+    if requested_search_mode is not None and requested_search_mode not in SEARCH_MODES:
+        raise PolicyError(
+            "invalid_search_mode",
+            f"Invalid search_mode '{requested_search_mode}'; allowed: {', '.join(SEARCH_MODES)}",
+        )
+    if requested_web_search is not None and requested_web_search not in WEB_SEARCH_MODES:
+        raise PolicyError(
+            "invalid_arguments",
+            f"Invalid web_search '{requested_web_search}'; allowed: {', '.join(WEB_SEARCH_MODES)}",
+        )
+    if requested_search_mode is not None and requested_web_search is not None:
+        if requested_search_mode in ("framework", "disabled") and requested_web_search != "disabled":
+            raise PolicyError(
+                "search_mode_conflict",
+                f"search_mode='{requested_search_mode}' conflicts with web_search='{requested_web_search}'",
+            )
+        if requested_search_mode == "native" and requested_web_search == "disabled":
+            raise PolicyError(
+                "search_mode_conflict",
+                "search_mode='native' conflicts with web_search='disabled'",
+            )
+
+
+def _validate_worktree_branch_arg(branch: str | None) -> None:
+    if branch is None:
+        return
+    if not _BRANCH_RE.match(branch) or ".." in branch or branch.startswith("-"):
+        raise PolicyError("invalid_worktree_branch", f"Invalid git branch name: '{branch}'")
+
+
+def _is_ephemeral_include_turns_error(exc: AppServerError) -> bool:
+    msg = (exc.message or "").lower()
+    if exc.rpc_code == -32600 and ("ephemeral" in msg or "includeturns" in msg or "include_turns" in msg):
+        return True
+    if "ephemeral" in msg and ("includeturns" in msg or "include_turns" in msg or "turns" in msg):
+        return True
+    return exc.rpc_code == -32600 and "not support" in msg
+
+
+def _redact_collector_snapshot(ctx: RuntimeContext, snap: dict[str, Any]) -> dict[str, Any]:
+    out = dict(snap)
+    active_item = out.get("active_item")
+    if isinstance(active_item, dict):
+        redacted_item = dict(active_item)
+        if isinstance(redacted_item.get("summary"), str):
+            redacted_item["summary"] = ctx.redact(redacted_item["summary"])
+        out["active_item"] = redacted_item
+    recent = out.get("recent_activity")
+    if isinstance(recent, list):
+        redacted_recent: list[dict[str, Any]] = []
+        for entry in recent:
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            if isinstance(item.get("detail"), str):
+                item["detail"] = ctx.redact(item["detail"])
+            redacted_recent.append(item)
+        out["recent_activity"] = redacted_recent
+    return out
+
+
+def _make_reconcile_fn(proc: AppServerProcess):
+    async def _reconcile_thread(thread_id: str) -> dict[str, Any] | None:
+        if not proc.is_alive:
+            return None
+        try:
+            resp = await proc.request(
+                "thread/read",
+                {"threadId": thread_id, "includeTurns": True},
+                timeout=10.0,
+            )
+            thread_obj = resp.get("thread")
+            return thread_obj if isinstance(thread_obj, dict) else resp
+        except AppServerError as exc:
+            if _is_ephemeral_include_turns_error(exc):
+                try:
+                    resp = await proc.request(
+                        "thread/read",
+                        {"threadId": thread_id, "includeTurns": False},
+                        timeout=10.0,
+                    )
+                    thread_obj = resp.get("thread")
+                    return thread_obj if isinstance(thread_obj, dict) else resp
+                except AppServerError:
+                    return None
+            return None
+
+    return _reconcile_thread
 
 
 def _parse_optional_int(
@@ -93,6 +197,7 @@ class RuntimeContext:
     jobs: JobManager
     base_env: Mapping[str, str]
     default_timeout: float = 120.0
+    max_wait_timeout: float = 150.0
     transport: str = "stdio"
     runner_script: Path | None = None
 
@@ -842,6 +947,8 @@ async def _run_via_app_server(
 ) -> dict[str, Any]:
     extra_env = _build_child_extra_env(ctx, profile=profile, search_policy=search_policy)
     proc = await ctx.pool.acquire(codex_home, run_cwd, ctx.base_env, extra_env)
+    job.worker_alive_fn = lambda: proc.is_alive
+    job.set_phase("starting", message="acquired app-server worker")
 
     common_thread_params: dict[str, Any] = {
         "cwd": str(run_cwd),
@@ -928,9 +1035,21 @@ async def _run_via_app_server(
 
     async def _on_progress(event: str, payload: dict[str, Any]) -> None:
         job.partial_text = collector.partial_text
-        await job.emit_progress(f"{event}: {json.dumps(payload, ensure_ascii=False)[:200]}")
+        if collector.active_turn_id:
+            job.turn_id = collector.active_turn_id
+        changed_phase = job.apply_collector_snapshot(
+            _redact_collector_snapshot(ctx, collector.activity_snapshot())
+        )
+        if changed_phase:
+            await job.emit_phase_log(changed_phase)
+        msg = ctx.redact(f"{event}: {json.dumps(payload, ensure_ascii=False)[:200]}")
+        await job.emit_progress(msg)
 
-    collector = TurnCollector(thread_id=active_thread_id, progress_cb=_on_progress)
+    collector = TurnCollector(
+        thread_id=active_thread_id,
+        progress_cb=_on_progress,
+        reconcile_fn=_make_reconcile_fn(proc),
+    )
     proc.attach_collector(active_thread_id, collector)
     proc.active_turns += 1
 
@@ -962,11 +1081,20 @@ async def _run_via_app_server(
             if isinstance(turn_obj, dict) and isinstance(turn_obj.get("id"), str)
             else None
         )
-        collector.turn_id = active_turn_id
-        job.turn_id = active_turn_id
+        if active_turn_id:
+            collector.register_turn_id(active_turn_id, active=True)
+        job.turn_id = collector.active_turn_id or active_turn_id
+        if job.phase in ("queued", "starting", "preparing_home", "preparing_worktree"):
+            job.set_phase("running", message="turn started")
+            await job.emit_phase_log("running", f"turn started on {active_thread_id}")
 
         async def _cancel_turn() -> None:
-            current_turn_id = job.turn_id or active_turn_id
+            current_turn_id = (
+                collector.active_turn_id
+                or collector.root_turn_id
+                or job.turn_id
+                or active_turn_id
+            )
             if current_turn_id and proc.is_alive:
                 with contextlib.suppress(Exception):
                     await proc.request(
@@ -976,7 +1104,7 @@ async def _run_via_app_server(
                     )
 
         async def _steer_turn(user_input: list[dict[str, Any]]) -> dict[str, Any]:
-            current_turn_id = job.turn_id or active_turn_id
+            current_turn_id = collector.active_turn_id or job.turn_id or active_turn_id
             if not current_turn_id or not proc.is_alive:
                 raise PolicyError(
                     "job_not_steerable",
@@ -993,8 +1121,8 @@ async def _run_via_app_server(
             )
             new_turn_id = resp.get("turnId")
             if isinstance(new_turn_id, str) and new_turn_id:
+                collector.register_turn_id(new_turn_id, active=True)
                 job.turn_id = new_turn_id
-                collector.turn_id = new_turn_id
             return resp
 
         job.cancel_hook = _cancel_turn
@@ -1003,6 +1131,9 @@ async def _run_via_app_server(
 
         await collector.done.wait()
         await collector.flush_progress()
+        job.apply_collector_snapshot(
+            _redact_collector_snapshot(ctx, collector.activity_snapshot())
+        )
         clean_final = collector.final_text
         commentary = collector.commentary
         job.partial_text = clean_final
@@ -1013,7 +1144,7 @@ async def _run_via_app_server(
             "status": turn_status,
             "backend": "app-server",
             "thread_id": active_thread_id,
-            "turn_id": job.turn_id or active_turn_id or terminal.get("id"),
+            "turn_id": collector.active_turn_id or job.turn_id or active_turn_id or terminal.get("id"),
             "text": clean_final,
             "final_text": clean_final,
             "model": thread_resp.get("model") or model,
@@ -1038,8 +1169,10 @@ async def _run_via_app_server(
             res["error"] = collector.errors[-1]
         return res
     finally:
+        collector.cancel_timers()
         job.steer_hook = None
         proc.active_turns = max(0, proc.active_turns - 1)
+        proc.mark_activity()
         proc.detach_collector(active_thread_id, collector)
 
 
@@ -1145,12 +1278,16 @@ async def _run_via_exec_fallback(
             start_new_session=True,
         )
         job.cancel_hook = lambda: _terminate_subprocess(proc)
+        job.worker_alive_fn = lambda: proc.returncode is None
+        job.set_phase("running", message="codex exec started")
+        await job.emit_phase_log("running", "codex exec started")
         job.started_event.set()
 
         exec_collector = TurnCollector(thread_id="exec")
         raw_lines: list[str] = []
         errors: list[str] = []
         thread_id: str | None = None
+        last_stderr_progress = 0.0
 
         async def _read_stdout() -> None:
             assert proc.stdout is not None
@@ -1166,6 +1303,7 @@ async def _run_via_exec_fallback(
                 except json.JSONDecodeError:
                     raw_lines.append(line)
                     job.partial_text = "\n".join(raw_lines)
+                    job.touch_activity(event="exec_stdout", detail=line[:120])
                     continue
                 if not isinstance(ev, dict):
                     continue
@@ -1174,27 +1312,47 @@ async def _run_via_exec_fallback(
                     thread_id = ev["thread_id"]
                     job.thread_id = thread_id
                 ev_type = ev.get("type")
-                if ev_type == "item.completed":
+                if ev_type == "item.started":
+                    item = ev.get("item")
+                    if isinstance(item, dict):
+                        itype = str(item.get("type") or "unknown")
+                        job.touch_activity(event="item_started", detail=itype)
+                        await job.emit_progress(f"exec_item_started: {itype}")
+                elif ev_type == "item.completed":
                     item = ev.get("item")
                     if isinstance(item, dict):
                         exec_collector._record_completed_item(item)
-                        if item.get("type") in ("agent_message", "agentMessage"):
+                        itype = str(item.get("type") or "unknown")
+                        job.touch_activity(event="item_completed", detail=itype)
+                        if itype in ("agent_message", "agentMessage"):
                             job.partial_text = exec_collector.partial_text
                             await job.emit_progress(f"exec_message len={len(job.partial_text)}")
+                        else:
+                            await job.emit_progress(f"exec_item_completed: {itype}")
                 elif ev_type == "error":
                     msg = ev.get("message") or str(ev)
                     errors.append(str(msg))
+                    job.touch_activity(event="error", detail=str(msg)[:120])
+                    await job.emit_progress(f"exec_error: {str(msg)[:120]}")
 
         stderr_bytes = bytearray()
 
         async def _read_stderr() -> None:
+            nonlocal last_stderr_progress
             assert proc.stderr is not None
             while True:
-                chunk = await proc.stderr.read(8192)
-                if not chunk:
+                raw = await proc.stderr.readline()
+                if not raw:
                     break
                 if len(stderr_bytes) < 65536:
-                    stderr_bytes.extend(chunk)
+                    stderr_bytes.extend(raw[: max(0, 65536 - len(stderr_bytes))])
+                text_line = ctx.redact(raw.decode("utf-8", errors="replace").strip())
+                if text_line:
+                    job.touch_activity(event="exec_stderr", detail=text_line[:120])
+                    now = time.monotonic()
+                    if now - last_stderr_progress >= 0.5:
+                        last_stderr_progress = now
+                        await job.emit_progress(f"exec_stderr: {text_line[:160]}")
 
         await asyncio.gather(_read_stdout(), _read_stderr())
         rc = await proc.wait()
@@ -1239,6 +1397,7 @@ async def handle_icodex_run(
     args: dict[str, Any],
     *,
     progress_sender: ProgressSender | None = None,
+    log_sender: LogSender | None = None,
     on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> dict[str, Any]:
     ctx.security.check_recursion()
@@ -1286,6 +1445,7 @@ async def handle_icodex_run(
 
     requested_search_mode = _parse_optional_str(args.get("search_mode"), "search_mode")
     requested_web_search = _parse_optional_str(args.get("web_search"), "web_search")
+    _validate_search_override_args(requested_search_mode, requested_web_search)
 
     developer_instructions = (
         args.get("developer_instructions")
@@ -1293,7 +1453,9 @@ async def handle_icodex_run(
         else None
     )
     output_schema = args.get("output_schema") if isinstance(args.get("output_schema"), dict) else None
-    timeout_seconds = _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout)
+    timeout_seconds, timeout_clamped = _resolve_wait_timeout(
+        ctx, args.get("timeout_seconds"), ctx.default_timeout
+    )
     async_mode = bool(args.get("async_mode", False))
 
     use_worktree = bool(args.get("worktree", False))
@@ -1301,43 +1463,59 @@ async def handle_icodex_run(
     worktree_branch_req = (
         args.get("worktree_branch") if isinstance(args.get("worktree_branch"), str) else None
     )
-
-    repo_root: Path | None = None
-    wt_path: Path | None = None
-    wt_branch: str | None = None
-    run_cwd = cwd
     if use_worktree:
-        repo_root, wt_path, wt_branch = await asyncio.to_thread(
-            _create_git_worktree, cwd, worktree_branch_req, ctx.security.allowed_roots
-        )
-        run_cwd = wt_path
-
-    try:
-        codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, run_cwd)
-        search_policy = resolve_search_policy(
-            codex_home,
-            ctx.base_env,
-            preset=preset,
-            requested_search_mode=requested_search_mode,
-            requested_web_search=requested_web_search,
-        )
-        thread_config = _build_thread_config(
-            ctx,
-            codex_home,
-            profile,
-            sandbox_mode=sandbox_mode,
-            preset_config=preset.to_thread_config() if preset else None,
-            disable_nested_mcp=disable_nested_mcp,
-            enable_iwiki=enable_iwiki,
-            search_policy=search_policy,
-        )
-    except BaseException:
-        if use_worktree and not keep_worktree and repo_root is not None and wt_path is not None and wt_branch is not None:
-            await asyncio.to_thread(_remove_git_worktree, repo_root, wt_path, wt_branch)
-        raise
+        _validate_worktree_branch_arg(worktree_branch_req)
 
     async def _runner(job: Job) -> dict[str, Any]:
+        repo_root: Path | None = None
+        wt_path: Path | None = None
+        wt_branch: str | None = None
+        wt_cancel_flag = threading.Event()
+        run_cwd = cwd
         try:
+            if use_worktree:
+                job.set_phase("preparing_worktree", message="creating git worktree")
+                await job.emit_phase_log("preparing_worktree", "creating git worktree")
+
+                def _create_or_cleanup_worktree() -> tuple[Path, Path, str]:
+                    created_repo, created_path, created_branch = _create_git_worktree(
+                        cwd, worktree_branch_req, ctx.security.allowed_roots
+                    )
+                    if wt_cancel_flag.is_set() and not keep_worktree:
+                        _remove_git_worktree(created_repo, created_path, created_branch)
+                    return created_repo, created_path, created_branch
+
+                try:
+                    repo_root, wt_path, wt_branch = await asyncio.to_thread(
+                        _create_or_cleanup_worktree
+                    )
+                except asyncio.CancelledError:
+                    wt_cancel_flag.set()
+                    raise
+                run_cwd = wt_path
+                job.metadata["cwd"] = str(run_cwd)
+
+            job.set_phase("preparing_home", message=f"preparing {profile} CODEX_HOME")
+            codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, run_cwd)
+            search_policy = resolve_search_policy(
+                codex_home,
+                ctx.base_env,
+                preset=preset,
+                requested_search_mode=requested_search_mode,
+                requested_web_search=requested_web_search,
+            )
+            job.metadata["search_mode"] = search_policy.mode
+            thread_config = _build_thread_config(
+                ctx,
+                codex_home,
+                profile,
+                sandbox_mode=sandbox_mode,
+                preset_config=preset.to_thread_config() if preset else None,
+                disable_nested_mcp=disable_nested_mcp,
+                enable_iwiki=enable_iwiki,
+                search_policy=search_policy,
+            )
+
             if backend == "exec":
                 res = await _run_via_exec_fallback(
                     ctx,
@@ -1390,24 +1568,29 @@ async def handle_icodex_run(
             return res
         finally:
             if use_worktree and not keep_worktree and repo_root is not None and wt_path is not None and wt_branch is not None:
-                await asyncio.to_thread(_remove_git_worktree, repo_root, wt_path, wt_branch)
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        asyncio.to_thread(_remove_git_worktree, repo_root, wt_path, wt_branch)
+                    )
 
     return await ctx.jobs.start_and_await(
         kind="run",
         metadata={
-            "cwd": str(run_cwd),
+            "cwd": str(cwd),
             "model": effective_model,
             "reasoning_effort": reasoning_effort,
             "router_preset": router_preset_name,
             "sandbox": sandbox_mode,
             "context_profile": profile,
-            "search_mode": search_policy.mode,
+            "search_mode": requested_search_mode or "inherit",
             "backend": backend,
         },
         runner=_runner,
         timeout_seconds=timeout_seconds,
+        timeout_clamped=timeout_clamped,
         async_mode=async_mode,
         progress_sender=progress_sender,
+        log_sender=log_sender,
         on_register_cancel=on_register_cancel,
     )
 
@@ -1415,6 +1598,8 @@ async def handle_icodex_run(
 async def handle_icodex_exec_command(
     ctx: RuntimeContext,
     args: dict[str, Any],
+    *,
+    on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> dict[str, Any]:
     ctx.security.check_recursion()
     command = args.get("command")
@@ -1432,6 +1617,18 @@ async def handle_icodex_exec_command(
     writable_roots = ctx.security.validate_writable_roots(args.get("writable_roots"), cwd)
     timeout_ms = _parse_optional_int(args.get("timeout_ms"), "timeout_ms", min_val=100)
     output_bytes_cap = _parse_optional_int(args.get("output_bytes_cap"), "output_bytes_cap", min_val=256)
+
+    max_timeout_ms = max(100, int(ctx.max_wait_timeout * 1000))
+    if timeout_ms is not None:
+        if timeout_ms > max_timeout_ms:
+            effective_timeout_ms = max_timeout_ms
+            timeout_clamped = True
+        else:
+            effective_timeout_ms = timeout_ms
+            timeout_clamped = False
+    else:
+        effective_timeout_ms = min(60000, max_timeout_ms)
+        timeout_clamped = 60000 > max_timeout_ms
 
     sanitized_env: dict[str, str] | None = None
     if "env" in args and args["env"] is not None:
@@ -1458,9 +1655,11 @@ async def handle_icodex_exec_command(
         _build_child_extra_env(ctx, profile=profile),
     )
 
+    process_id = f"exec_{uuid.uuid4().hex[:12]}"
     params: dict[str, Any] = {
         "command": command,
         "cwd": str(cwd),
+        "processId": process_id,
         "sandboxPolicy": build_sandbox_policy(
             sandbox_mode,
             cwd,
@@ -1468,15 +1667,37 @@ async def handle_icodex_exec_command(
             writable_roots=writable_roots,
         ),
     }
-    if timeout_ms is not None:
-        params["timeoutMs"] = timeout_ms
+    params["timeoutMs"] = effective_timeout_ms
     if output_bytes_cap is not None:
         params["outputBytesCap"] = output_bytes_cap
     if sanitized_env is not None:
         params["env"] = sanitized_env
 
-    timeout_sec = max(30.0, (params.get("timeoutMs", 60000) / 1000.0) + 15.0)
-    resp = await proc.request("command/exec", params, timeout=timeout_sec)
+    terminated = False
+
+    async def _terminate_exec() -> None:
+        nonlocal terminated
+        if terminated or not proc.is_alive:
+            return
+        terminated = True
+        with contextlib.suppress(Exception):
+            await proc.request("command/exec/terminate", {"processId": process_id}, timeout=5.0)
+
+    if on_register_cancel is not None:
+        on_register_cancel(_terminate_exec)
+
+    grace = min(5.0, max(1.0, (effective_timeout_ms / 1000.0) * 0.05))
+    timeout_sec = (effective_timeout_ms / 1000.0) + grace
+    try:
+        resp = await proc.request("command/exec", params, timeout=timeout_sec)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.shield(_terminate_exec()), timeout=2.0)
+        raise
+    except AppServerError as exc:
+        if exc.code == "app_server_timeout":
+            await _terminate_exec()
+        raise
     exit_code = int(resp.get("exitCode", -1))
     return {
         "status": "completed" if exit_code == 0 else "failed",
@@ -1486,6 +1707,8 @@ async def handle_icodex_exec_command(
         "sandbox": sandbox_mode,
         "cwd": str(cwd),
         "context_profile": profile,
+        "effective_timeout_seconds": round(effective_timeout_ms / 1000.0, 3),
+        "timeout_clamped": timeout_clamped,
     }
 
 
@@ -1494,6 +1717,7 @@ async def handle_icodex_review(
     args: dict[str, Any],
     *,
     progress_sender: ProgressSender | None = None,
+    log_sender: LogSender | None = None,
     on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> dict[str, Any]:
     ctx.security.check_recursion()
@@ -1539,32 +1763,40 @@ async def handle_icodex_review(
         raise PolicyError("invalid_arguments", "'enable_iwiki=true' requires context_profile='project'")
     requested_search_mode = _parse_optional_str(args.get("search_mode"), "search_mode")
     requested_web_search = _parse_optional_str(args.get("web_search"), "web_search")
-    timeout_seconds = _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout)
+    _validate_search_override_args(requested_search_mode, requested_web_search)
+    timeout_seconds, timeout_clamped = _resolve_wait_timeout(
+        ctx, args.get("timeout_seconds"), ctx.default_timeout
+    )
     async_mode = bool(args.get("async_mode", False))
-    codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
-    search_policy = resolve_search_policy(
-        codex_home,
-        ctx.base_env,
-        preset=preset,
-        requested_search_mode=requested_search_mode,
-        requested_web_search=requested_web_search,
-    )
-    thread_config = _build_thread_config(
-        ctx,
-        codex_home,
-        profile,
-        sandbox_mode=sandbox_mode,
-        preset_config=preset.to_thread_config() if preset else None,
-        disable_nested_mcp=disable_nested_mcp,
-        enable_iwiki=enable_iwiki,
-        search_policy=search_policy,
-    )
-    if reasoning_effort:
-        thread_config["model_reasoning_effort"] = reasoning_effort
 
     async def _runner(job: Job) -> dict[str, Any]:
+        job.set_phase("preparing_home", message=f"preparing {profile} CODEX_HOME")
+        codex_home = await asyncio.to_thread(_prepare_home, ctx, profile, cwd)
+        search_policy = resolve_search_policy(
+            codex_home,
+            ctx.base_env,
+            preset=preset,
+            requested_search_mode=requested_search_mode,
+            requested_web_search=requested_web_search,
+        )
+        job.metadata["search_mode"] = search_policy.mode
+        thread_config = _build_thread_config(
+            ctx,
+            codex_home,
+            profile,
+            sandbox_mode=sandbox_mode,
+            preset_config=preset.to_thread_config() if preset else None,
+            disable_nested_mcp=disable_nested_mcp,
+            enable_iwiki=enable_iwiki,
+            search_policy=search_policy,
+        )
+        if reasoning_effort:
+            thread_config["model_reasoning_effort"] = reasoning_effort
+
         extra_env = _build_child_extra_env(ctx, profile=profile, search_policy=search_policy)
         proc = await ctx.pool.acquire(codex_home, cwd, ctx.base_env, extra_env)
+        job.worker_alive_fn = lambda: proc.is_alive
+        job.set_phase("starting", message="starting review thread")
         base_thread_id = args.get("thread_id")
         state_fp = _thread_state_fingerprint(
             sandbox_mode=sandbox_mode,
@@ -1619,6 +1851,10 @@ async def handle_icodex_review(
                 state_fingerprint=state_fp,
             )
 
+        # Clear any stale early events on base_thread_id (for both new and resumed threads)
+        # before starting the review so replay after review/start only contains fresh events.
+        proc.clear_early_events(base_thread_id)
+
         review_resp = await proc.request(
             "review/start",
             {"threadId": base_thread_id, "target": target, "delivery": "inline"},
@@ -1633,21 +1869,40 @@ async def handle_icodex_review(
         )
         job.thread_id = review_thread_id
         job.turn_id = review_turn_id
+        job.set_phase("reviewing", message="review turn started")
+        await job.emit_phase_log("reviewing", f"review started on {review_thread_id}")
 
         async def _on_progress(event: str, payload: dict[str, Any]) -> None:
             job.partial_text = collector.partial_text
-            await job.emit_progress(f"review:{event}")
+            if collector.active_turn_id:
+                job.turn_id = collector.active_turn_id
+            changed_phase = job.apply_collector_snapshot(
+                _redact_collector_snapshot(ctx, collector.activity_snapshot())
+            )
+            if changed_phase:
+                await job.emit_phase_log(changed_phase)
+            await job.emit_progress(ctx.redact(f"review:{event}"))
 
         collector = TurnCollector(
             thread_id=review_thread_id,
             turn_id=review_turn_id,
             progress_cb=_on_progress,
+            reconcile_fn=_make_reconcile_fn(proc),
+            phase="reviewing",
+            accept_first_started_turn=True,
         )
         proc.attach_collector(review_thread_id, collector)
+        if collector.active_turn_id:
+            job.turn_id = collector.active_turn_id
         proc.active_turns += 1
 
         async def _cancel_review() -> None:
-            current_turn_id = job.turn_id or review_turn_id
+            current_turn_id = (
+                collector.active_turn_id
+                or collector.root_turn_id
+                or job.turn_id
+                or review_turn_id
+            )
             if current_turn_id and proc.is_alive:
                 with contextlib.suppress(Exception):
                     await proc.request(
@@ -1656,35 +1911,17 @@ async def handle_icodex_review(
                         timeout=5.0,
                     )
 
-        async def _steer_review(user_input: list[dict[str, Any]]) -> dict[str, Any]:
-            current_turn_id = job.turn_id or review_turn_id
-            if not current_turn_id or not proc.is_alive:
-                raise PolicyError(
-                    "job_not_steerable",
-                    f"Job '{job.job_id}' does not have an active App Server turn",
-                )
-            resp = await proc.request(
-                "turn/steer",
-                {
-                    "threadId": review_thread_id,
-                    "expectedTurnId": current_turn_id,
-                    "input": user_input,
-                },
-                timeout=15.0,
-            )
-            new_turn_id = resp.get("turnId")
-            if isinstance(new_turn_id, str) and new_turn_id:
-                job.turn_id = new_turn_id
-                collector.turn_id = new_turn_id
-            return resp
-
         job.cancel_hook = _cancel_review
-        job.steer_hook = _steer_review
+        # Reviews do not support turn/steer; leave steer_hook unset for deterministic job_not_steerable.
+        job.steer_hook = None
         job.started_event.set()
 
         try:
             await collector.done.wait()
             await collector.flush_progress()
+            job.apply_collector_snapshot(
+                _redact_collector_snapshot(ctx, collector.activity_snapshot())
+            )
             clean_final = collector.final_text
             commentary = collector.commentary
             job.partial_text = clean_final
@@ -1693,7 +1930,7 @@ async def handle_icodex_review(
                 "status": str(terminal.get("status") or "completed"),
                 "review_thread_id": review_thread_id,
                 "thread_id": review_thread_id,
-                "turn_id": job.turn_id or review_turn_id,
+                "turn_id": collector.active_turn_id or job.turn_id or review_turn_id or terminal.get("id"),
                 "target": target,
                 "text": clean_final,
                 "final_text": clean_final,
@@ -1707,10 +1944,18 @@ async def handle_icodex_review(
             }
             if commentary:
                 res["commentary"] = commentary
+            if collector.token_usage:
+                res["token_usage"] = collector.token_usage
+            if terminal.get("error"):
+                res["error"] = terminal["error"]
+            elif collector.errors:
+                res["error"] = collector.errors[-1]
             return res
         finally:
+            collector.cancel_timers()
             job.steer_hook = None
             proc.active_turns = max(0, proc.active_turns - 1)
+            proc.mark_activity()
             proc.detach_collector(review_thread_id, collector)
 
     return await ctx.jobs.start_and_await(
@@ -1718,8 +1963,10 @@ async def handle_icodex_review(
         metadata={"cwd": str(cwd), "target_type": target_type, "sandbox": sandbox_mode},
         runner=_runner,
         timeout_seconds=timeout_seconds,
+        timeout_clamped=timeout_clamped,
         async_mode=async_mode,
         progress_sender=progress_sender,
+        log_sender=log_sender,
         on_register_cancel=on_register_cancel,
     )
 
@@ -1733,10 +1980,12 @@ async def _run_profile_subcommand(
     timeout_seconds: float,
     async_mode: bool,
     *,
+    timeout_clamped: bool = False,
     model: str | None = None,
     reasoning_effort: str | None = None,
     router_preset: str | None = None,
     progress_sender: ProgressSender | None = None,
+    log_sender: LogSender | None = None,
     on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> dict[str, Any]:
     ctx.security.check_recursion()
@@ -1760,43 +2009,45 @@ async def _run_profile_subcommand(
         resolve_router_preset(ctx.shared_dir, router_preset, ctx.base_env)
 
     cwd = ctx.security.validate_cwd(cwd_arg, ctx.startup_cwd)
-    codex_home = await asyncio.to_thread(
-        prepare_project_home, ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin, ctx.base_env
-    )
     runner_script = ctx.profile_runner
     if not runner_script.is_file():
         raise PolicyError("runner_missing", f"Profile runner not found: {runner_script}")
 
-    cmd = [
-        sys.executable,
-        str(runner_script),
-        subcommand,
-        "--target-root",
-        str(cwd),
-        "--codex-home",
-        str(codex_home),
-        "--shared-root",
-        str(ctx.shared_dir),
-        "--binary",
-        str(ctx.codex_bin),
-        "--topic",
-        topic,
-    ]
-    if subcommand == "run-task" and task_id is not None:
-        cmd.extend(["--task", task_id])
-    if model:
-        cmd.extend(["--model", model])
-    if reasoning_effort:
-        cmd.extend(["--reasoning-effort", reasoning_effort])
-    if router_preset:
-        cmd.extend(["--router-preset", router_preset])
-
-    proc_env = dict(ctx.base_env)
-    proc_env["CODEX_HOME"] = str(codex_home)
-    proc_env.pop("ICODEX_CAVEMAN_MODE", None)
-    proc_env.update(_build_child_extra_env(ctx, profile="project"))
-
     async def _runner(job: Job) -> dict[str, Any]:
+        job.set_phase("preparing_home", message="preparing project CODEX_HOME")
+        codex_home = await asyncio.to_thread(
+            prepare_project_home, ctx.homes_dir, ctx.shared_dir, cwd, ctx.codex_bin, ctx.base_env
+        )
+        cmd = [
+            sys.executable,
+            str(runner_script),
+            subcommand,
+            "--target-root",
+            str(cwd),
+            "--codex-home",
+            str(codex_home),
+            "--shared-root",
+            str(ctx.shared_dir),
+            "--binary",
+            str(ctx.codex_bin),
+            "--topic",
+            topic,
+        ]
+        if subcommand == "run-task" and task_id is not None:
+            cmd.extend(["--task", task_id])
+        if model:
+            cmd.extend(["--model", model])
+        if reasoning_effort:
+            cmd.extend(["--reasoning-effort", reasoning_effort])
+        if router_preset:
+            cmd.extend(["--router-preset", router_preset])
+
+        proc_env = dict(ctx.base_env)
+        proc_env["CODEX_HOME"] = str(codex_home)
+        proc_env["ICODEX_PROFILE_PROGRESS"] = "1"
+        proc_env.pop("ICODEX_CAVEMAN_MODE", None)
+        proc_env.update(_build_child_extra_env(ctx, profile="project"))
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd),
@@ -1808,21 +2059,40 @@ async def _run_profile_subcommand(
             start_new_session=True,
         )
         job.cancel_hook = lambda: _terminate_subprocess(proc)
+        job.worker_alive_fn = lambda: proc.returncode is None
+        job.set_phase("running", message=f"{subcommand} started")
+        await job.emit_phase_log("running", f"{subcommand} started for topic={topic}")
         job.started_event.set()
 
         out_lines: list[str] = []
         err_lines: list[str] = []
+        last_stderr_emit = 0.0
 
         async def _pump(stream: asyncio.StreamReader, bucket: list[str], is_stdout: bool) -> None:
+            nonlocal last_stderr_emit
             while True:
                 raw = await stream.readline()
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace")
                 bucket.append(line)
+                stripped = line.strip()
                 if is_stdout:
                     job.partial_text = "".join(bucket)
-                    await job.emit_progress(f"{subcommand}: {line.strip()[:160]}")
+                    if stripped:
+                        job.touch_activity(event="stdout", detail=stripped[:120])
+                        await job.emit_progress(f"{subcommand}: {stripped[:160]}")
+                elif stripped:
+                    redacted = ctx.redact(stripped)
+                    is_profile_progress = redacted.startswith("[icodex-profile]")
+                    job.touch_activity(
+                        event="profile_progress" if is_profile_progress else "stderr",
+                        detail=redacted[:120],
+                    )
+                    now = time.monotonic()
+                    if is_profile_progress or (now - last_stderr_emit) >= 0.5:
+                        last_stderr_emit = now
+                        await job.emit_progress(f"{subcommand}: {redacted[:160]}")
 
         assert proc.stdout is not None and proc.stderr is not None
         await asyncio.gather(
@@ -1874,8 +2144,10 @@ async def _run_profile_subcommand(
         },
         runner=_runner,
         timeout_seconds=timeout_seconds,
+        timeout_clamped=timeout_clamped,
         async_mode=async_mode,
         progress_sender=progress_sender,
+        log_sender=log_sender,
         on_register_cancel=on_register_cancel,
     )
 
@@ -1885,20 +2157,26 @@ async def handle_icodex_run_task(
     args: dict[str, Any],
     *,
     progress_sender: ProgressSender | None = None,
+    log_sender: LogSender | None = None,
     on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> dict[str, Any]:
+    timeout_seconds, timeout_clamped = _resolve_wait_timeout(
+        ctx, args.get("timeout_seconds"), ctx.default_timeout
+    )
     return await _run_profile_subcommand(
         ctx,
         "run-task",
         str(args.get("topic") or ""),
         str(args.get("task_id") or ""),
         args.get("cwd"),
-        _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout),
+        timeout_seconds,
         bool(args.get("async_mode", False)),
+        timeout_clamped=timeout_clamped,
         model=_parse_optional_str(args.get("model"), "model"),
         reasoning_effort=_parse_optional_str(args.get("reasoning_effort"), "reasoning_effort"),
         router_preset=_parse_optional_str(args.get("router_preset"), "router_preset"),
         progress_sender=progress_sender,
+        log_sender=log_sender,
         on_register_cancel=on_register_cancel,
     )
 
@@ -1908,20 +2186,26 @@ async def handle_icodex_orchestrate(
     args: dict[str, Any],
     *,
     progress_sender: ProgressSender | None = None,
+    log_sender: LogSender | None = None,
     on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> dict[str, Any]:
+    timeout_seconds, timeout_clamped = _resolve_wait_timeout(
+        ctx, args.get("timeout_seconds"), ctx.default_timeout
+    )
     return await _run_profile_subcommand(
         ctx,
         "orchestrate",
         str(args.get("topic") or ""),
         None,
         args.get("cwd"),
-        _parse_positive_timeout(args.get("timeout_seconds"), ctx.default_timeout),
+        timeout_seconds,
         bool(args.get("async_mode", False)),
+        timeout_clamped=timeout_clamped,
         model=_parse_optional_str(args.get("model"), "model"),
         reasoning_effort=_parse_optional_str(args.get("reasoning_effort"), "reasoning_effort"),
         router_preset=_parse_optional_str(args.get("router_preset"), "router_preset"),
         progress_sender=progress_sender,
+        log_sender=log_sender,
         on_register_cancel=on_register_cancel,
     )
 
@@ -1995,12 +2279,37 @@ async def handle_icodex_threads(
         raise PolicyError("invalid_arguments", f"'thread_id' is required for action='{action}'")
 
     if action == "read":
-        resp = await proc.request(
-            "thread/read",
-            {"threadId": thread_id, "includeTurns": bool(args.get("include_turns", True))},
-            timeout=30.0,
-        )
-        return {"action": "read", "context_profile": profile, "thread": resp.get("thread", resp)}
+        explicit_include_turns = _parse_optional_bool(args.get("include_turns"), "include_turns")
+        include_turns = True if explicit_include_turns is None else explicit_include_turns
+        turns_omitted_ephemeral = False
+        try:
+            resp = await proc.request(
+                "thread/read",
+                {"threadId": thread_id, "includeTurns": include_turns},
+                timeout=30.0,
+            )
+        except AppServerError as exc:
+            if (
+                include_turns
+                and explicit_include_turns is not True
+                and _is_ephemeral_include_turns_error(exc)
+            ):
+                resp = await proc.request(
+                    "thread/read",
+                    {"threadId": thread_id, "includeTurns": False},
+                    timeout=30.0,
+                )
+                turns_omitted_ephemeral = True
+            else:
+                raise
+        out: dict[str, Any] = {
+            "action": "read",
+            "context_profile": profile,
+            "thread": resp.get("thread", resp),
+        }
+        if turns_omitted_ephemeral:
+            out["turns_omitted_ephemeral"] = True
+        return out
 
     if action == "delete":
         if ctx.pool.has_active_thread(thread_id) or proc.has_active_collector(thread_id):
@@ -2040,13 +2349,20 @@ async def handle_icodex_job_wait(
     args: dict[str, Any],
     *,
     progress_sender: ProgressSender | None = None,
+    log_sender: LogSender | None = None,
 ) -> dict[str, Any]:
     job_id = args.get("job_id")
     if not isinstance(job_id, str) or not job_id:
         raise PolicyError("invalid_arguments", "'job_id' is required")
-    timeout_seconds = _parse_positive_timeout(args.get("timeout_seconds"), 60.0)
+    timeout_seconds, timeout_clamped = _resolve_wait_timeout(
+        ctx, args.get("timeout_seconds"), 60.0
+    )
     res = await ctx.jobs.wait_job(
-        job_id, timeout_seconds=timeout_seconds, progress_sender=progress_sender
+        job_id,
+        timeout_seconds=timeout_seconds,
+        timeout_clamped=timeout_clamped,
+        progress_sender=progress_sender,
+        log_sender=log_sender,
     )
     if res is None:
         raise PolicyError("job_not_found", f"Unknown job_id: {job_id}")
@@ -2145,6 +2461,8 @@ async def handle_icodex_status(ctx: RuntimeContext, _args: dict[str, Any]) -> di
             "current_depth": ctx.security.current_depth,
             "max_depth": ctx.security.max_depth,
             "default_timeout_seconds": ctx.default_timeout,
+            "max_wait_timeout_seconds": ctx.max_wait_timeout,
+            "heartbeat_interval_seconds": ctx.jobs.heartbeat_interval,
         },
         "auth": {
             "auth_json_present": auth_file.is_file(),
@@ -2170,6 +2488,7 @@ async def dispatch_tool(
     arguments: dict[str, Any],
     *,
     progress_sender: ProgressSender | None = None,
+    log_sender: LogSender | None = None,
     on_register_cancel: Callable[[CancelHook], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Execute one named tool and return (payload, is_error)."""
@@ -2179,17 +2498,23 @@ async def dispatch_tool(
                 ctx,
                 arguments,
                 progress_sender=progress_sender,
+                log_sender=log_sender,
                 on_register_cancel=on_register_cancel,
             )
             return res, res.get("status") == "failed"
         if name == "icodex_exec_command":
-            res = await handle_icodex_exec_command(ctx, arguments)
+            res = await handle_icodex_exec_command(
+                ctx,
+                arguments,
+                on_register_cancel=on_register_cancel,
+            )
             return res, False
         if name == "icodex_review":
             res = await handle_icodex_review(
                 ctx,
                 arguments,
                 progress_sender=progress_sender,
+                log_sender=log_sender,
                 on_register_cancel=on_register_cancel,
             )
             return res, res.get("status") == "failed"
@@ -2198,6 +2523,7 @@ async def dispatch_tool(
                 ctx,
                 arguments,
                 progress_sender=progress_sender,
+                log_sender=log_sender,
                 on_register_cancel=on_register_cancel,
             )
             return res, res.get("status") == "failed"
@@ -2206,6 +2532,7 @@ async def dispatch_tool(
                 ctx,
                 arguments,
                 progress_sender=progress_sender,
+                log_sender=log_sender,
                 on_register_cancel=on_register_cancel,
             )
             return res, res.get("status") == "failed"
@@ -2217,7 +2544,10 @@ async def dispatch_tool(
             return await handle_icodex_job_status(ctx, arguments), False
         if name == "icodex_job_wait":
             res = await handle_icodex_job_wait(
-                ctx, arguments, progress_sender=progress_sender
+                ctx,
+                arguments,
+                progress_sender=progress_sender,
+                log_sender=log_sender,
             )
             return res, res.get("status") == "failed"
         if name == "icodex_job_cancel":
