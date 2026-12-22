@@ -573,7 +573,7 @@ task-specific analysis or durable work.
    Resume only unfinished work. Never replay a completed operation. Preserve chain approvals and active loop checks.
 3. Resolve conflicting requests with the user before switching workflows.
 4. Honor explicit direct, chain or LoEn selection for new tasks. Preserve the `@topic` direct entry.
-5. Use Flow by default for new development tasks. Enter `$flow-01-task` after worktree isolation.
+5. Use Flow by default for new development tasks. Enter `$flow-01-task` after worktree isolation (or `$flow-00-research` first for read-only problem investigation; stage 00 transitions only to `$flow-01-task`).
    Reject later stages without qualifying evidence. Check each request against the ledger even when hooks lack context.
    Keep ordinary replies within the active stage. After a confirmed result, report it and stop.
    Require an explicit user request for another stage, including a return for fixes.

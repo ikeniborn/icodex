@@ -9,8 +9,8 @@ import tempfile
 
 
 STAGES = {
-    "flow-01-task", "flow-02-review", "flow-03-dev",
-    "flow-04-prod", "flow-05-audit",
+    "flow-00-research", "flow-01-task", "flow-02-review",
+    "flow-03-dev", "flow-04-prod", "flow-05-audit",
 }
 
 
