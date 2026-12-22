@@ -42,13 +42,13 @@ for name in using-superpowers using-git-worktrees finishing-a-development-branch
   test ! -e "$home/skills/$name"
 done
 set -- "$home"/skills/flow-*
-test "$#" -eq 5
-for name in flow-01-task flow-02-review flow-03-dev flow-04-prod flow-05-audit; do
+test "$#" -eq 6
+for name in flow-00-research flow-01-task flow-02-review flow-03-dev flow-04-prod flow-05-audit; do
   dir="$home/skills/$name"
   grep -Fxq "name: $name" "$dir/SKILL.md"
   test -s "$dir/../flow-01-task/references/delivery-flow.md"
 done
-test "$(find -L "$home"/skills/flow-* -name SKILL.md | wc -l)" -eq 5
+test "$(find -L "$home"/skills/flow-* -name SKILL.md | wc -l)" -eq 6
 test "$(find -L "$home"/skills/flow-* -name delivery-flow.md | wc -l)" -eq 1
 echo "verified native handoff"
 REC
