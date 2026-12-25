@@ -28,10 +28,14 @@ review() {
   grep -Fq "Атлас" "$ref"
   grep -Fq "Research Ready" "$ref"
   grep -Fq "Research Blocked" "$ref"
-  grep -Fq "gpt-6.3-astra" "$ref"
-  grep -Fq "xhigh" "$ref"
+  local research="$skills/flow-00-research/SKILL.md"
+  for file in "$research" "$ref"; do
+    grep -F 'iclaude-mcp' "$file" | grep -F 'iclaude_run' | grep -F 'router: true' | grep -F 'sandbox: "read-only"' | grep -Fq -- '--router'
+    if grep -Eq 'gpt-6.3-astra|reasoning_effort|icodex_job_wait|thread_id' "$file"; then return 1; fi
+  done
+  if grep -Fq icodex-mcp "$research"; then return 1; fi
   grep -Fq "Verify every operator edit" "$ref"
-  stage flow-00-research 'Атлас' 'read-only' 'sufficient useful set' 'Stop-budget' 'Fast-exit' 'compact dossier' 'gpt-6.3-astra' 'xhigh' 'Research Ready' 'Research Blocked' '$flow-01-task' 'task-page lint' 'without technical jargon'
+  stage flow-00-research 'Атлас' 'read-only' 'sufficient useful set' 'Stop-budget' 'Fast-exit' 'compact dossier' 'iclaude_job_wait' 'session_id' 'Research Ready' 'Research Blocked' '$flow-01-task' 'task-page lint' 'without technical jargon'
   stage flow-01-task 'open PR/MR' 'Review Ready' 'Review Not Ready' 'git rev-list --left-right --count' 'Lifecycle: in-progress' 'rejected alternatives' 'deferred to DEV/PROD' 'operator tool' 'mock selection' 'without technical jargon'
   stage flow-02-review 'Review Ready' 'DEV Ready' 'DEV Not Ready' 'backport' 'push fixes' 'commit SHA' 'repeat full review' 'never delegate code or test review' 'preserved business intent'
   diff -u - <(grep -E '^\| (Critical|High|Medium|Low) ' "$ref") <<'ROWS'
