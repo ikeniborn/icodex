@@ -76,3 +76,4 @@ __pycache__/
 *.pyc
 *.bak-*
 tmp
+.codex-lockfile.json
