@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Ensure the pinned codex binary is present & verified.
-# Idempotency (resolves F-001): a stamp file holds the installed tag; if it
-# matches the lockfile version and the binary is executable, skip the download.
+# A matching stamp allows independent repair of the pinned Linux helper.
 
 # --- Seams (overridable in tests) ---
 
@@ -184,6 +183,25 @@ _extract_code_mode_host() {
   _extract_release_binary "$1" 'codex-code-mode-host-*' code-mode-host "$ICODEX_SHARED_DIR/bin/codex-code-mode-host"
 }
 
+# Return the digest for the lockfile. Only an update accepts a new digest.
+_install_bwrap() (
+  local tag="$1" asset="${2/#codex-/bwrap-}" expected="$3" destination="$4" tarball sha
+  tarball="$(mktemp)" || return 1
+  trap 'rm -f "$tarball"' EXIT
+  log_info "downloading $asset from $tag..."
+  if ! _download "$(_release_url "$tag" "$asset")" "$tarball"; then
+    log_error "cannot download $asset for the Linux sandbox; retry --install or check the release"
+    return 1
+  fi
+  sha="$(_sha256 < "$tarball")" || return 1
+  if [[ -n "$expected" && "$expected" != "$sha" ]]; then
+    log_error "bwrap sha256 mismatch for $asset"
+    return 1
+  fi
+  _extract_release_binary "$tarball" "${asset%.tar.gz}" bwrap "$destination" || return 1
+  printf '%s\n' "$sha"
+)
+
 # install_ensure [--update]
 install_ensure() {
   local update=0
@@ -197,11 +215,13 @@ install_ensure() {
   want_version="$(lockfile_get "$ICODEX_LOCKFILE" version 2>/dev/null || true)"
   want_sha="$(lockfile_get "$ICODEX_LOCKFILE" sha256 2>/dev/null || true)"
 
-  # Idempotency: stamp matches pinned tag and binary present -> done.
-  if (( ! update )) && [[ -x "$ICODEX_BIN" && -x "$host_bin" && -f "$ICODEX_STAMP" && -n "$want_version" ]]; then
-    if [[ "$(cat "$ICODEX_STAMP")" == "$want_version" ]]; then
-      return 0
+  local bwrap_sha="" helper="$ICODEX_SHARED_DIR/bin/codex-resources/bwrap"
+  if [[ "$asset" == *-linux-musl.tar.gz ]]; then
+    if [[ -d "$helper" ]]; then
+      log_error "expected an executable file at $helper, found a directory"
+      return 1
     fi
+    bwrap_sha="$(lockfile_get "$ICODEX_LOCKFILE" bwrap_sha256 2>/dev/null || true)"
   fi
 
   local tag="$want_version"
@@ -211,11 +231,15 @@ install_ensure() {
   fi
   [[ -n "$tag" ]] || { log_error "no codex version pinned and latest unresolved"; return 1; }
 
-  if (( update )) && [[ -x "$ICODEX_BIN" && -x "$host_bin" && -f "$ICODEX_STAMP" && -n "$want_version" ]]; then
-    if [[ "$tag" == "$want_version" && "$(cat "$ICODEX_STAMP")" == "$tag" ]]; then
+  # Repair a pinned helper independently, including on an unchanged --update.
+  if [[ -x "$ICODEX_BIN" && -x "$host_bin" && -f "$ICODEX_STAMP" &&
+        "$tag" == "$want_version" && "$(cat "$ICODEX_STAMP")" == "$tag" ]]; then
+    if [[ -n "$bwrap_sha" && ! -x "$helper" ]]; then
+      _install_bwrap "$tag" "$asset" "$bwrap_sha" "$helper" >/dev/null || return 1
+    elif (( update )); then
       log_info "codex already at latest $tag; skipping download"
-      return 0
     fi
+    return 0
   fi
 
   local url host_url tarball host_tarball sha
@@ -243,20 +267,35 @@ install_ensure() {
     rm -f "$tarball" "$host_tarball"; return 1
   fi
 
+  # Keep the old helper until both release binaries have installed successfully.
+  local staged_helper=""
+  if [[ "$asset" == *-linux-musl.tar.gz ]] && [[ -n "$bwrap_sha" || "$update" == 1 ]]; then
+    (( update )) && bwrap_sha=""
+    if ! mkdir -p "${helper%/*}" || ! staged_helper="$(mktemp "$helper.XXXXXX")"; then
+      rm -f "$tarball" "$host_tarball"; return 1
+    fi
+    if ! bwrap_sha="$(_install_bwrap "$tag" "$asset" "$bwrap_sha" "$staged_helper")"; then
+      rm -f "$tarball" "$host_tarball" "$staged_helper"; return 1
+    fi
+  fi
+
   (( update )) && log_info "extracting codex binary..."
   if ! _extract_codex "$tarball"; then
-    rm -f "$tarball" "$host_tarball"; return 1
+    rm -f "$tarball" "$host_tarball" "$staged_helper"; return 1
   fi
   (( update )) && log_info "extracting code-mode host..."
   if ! _extract_code_mode_host "$host_tarball"; then
-    rm -f "$tarball" "$host_tarball"; return 1
+    rm -f "$tarball" "$host_tarball" "$staged_helper"; return 1
+  fi
+  if [[ -n "$staged_helper" ]] && ! mv -f "$staged_helper" "$helper"; then
+    rm -f "$tarball" "$host_tarball" "$staged_helper"; return 1
   fi
   printf '%s\n' "$tag" > "$ICODEX_STAMP"
   rm -f "$tarball" "$host_tarball"
 
   if (( update )); then
     log_info "writing lockfile..."
-    lockfile_write "$ICODEX_LOCKFILE" "$tag" "$asset" "$sha"
+    lockfile_write "$ICODEX_LOCKFILE" "$tag" "$asset" "$sha" "$bwrap_sha"
     log_info "pinned codex $tag (sha256 $sha)"
   fi
   return 0

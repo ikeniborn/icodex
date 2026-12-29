@@ -9,6 +9,7 @@ import contextlib
 import math
 import os
 import secrets
+import shutil
 import signal
 import sys
 from pathlib import Path
@@ -239,6 +240,14 @@ async def _run_server(args: argparse.Namespace) -> int:
     if not math.isfinite(args.heartbeat_interval) or args.heartbeat_interval < 0:
         sys.stderr.write("[icodex-mcp] ERROR: --heartbeat-interval must be a non-negative finite number\n")
         return 2
+
+    if sys.platform == "linux" and not args.codex_bin and not shutil.which("bwrap"):
+        helper = codex_bin.parent / "codex-resources" / "bwrap"
+        if not (helper.is_file() and os.access(helper, os.X_OK)):
+            sys.stderr.write(
+                "[icodex-mcp] WARNING: bwrap missing. Run icodex --install to repair "
+                "the Linux sandbox, then restart the MCP server.\n"
+            )
 
     pool = AppServerPool(codex_bin, idle_ttl=args.idle_ttl)
     jobs = JobManager(

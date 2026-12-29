@@ -10,6 +10,8 @@
 - **FD-3 stdout isolation:** The Bash entrypoint (`icodex.sh` + `icodex-mcp/mcp.sh`) moves original stdout to FD 3 (`exec 3>&1 1>&2`) before bootstrap so zero non-JSON bytes can ever corrupt MCP stdio.
 - **Directory layout:** The MCP server implementation lives flat in `icodex-mcp/` (`mcp.sh`, `server.py`, and pure-stdlib modules `app_server_client.py`, `homes.py`, `jobs.py`, `protocol.py`, `security.py`, `toml_lite.py`, `tools.py`, `transport_http.py`, `transport_stdio.py`, `version.py`).
 - **Per-instance helper isolation:** PII proxy and Langfuse helper PID/log/state files live in a private per-server-instance temp dir cleaned up on exit, preventing multi-harness collisions.
+- **Linux sandbox dependency:** With the managed CLI, MCP warns on stderr if neither `bwrap` on PATH nor an executable `.codex-isolated/bin/codex-resources/bwrap` is present. For an existing installation, run `./icodex.sh --install` and restart MCP. The installer checks the helper archive against `bwrap_sha256` from the Linux lockfile. Legacy pins without that field retain their previous behavior. With `--codex-bin`, provide a compatible system or bundled helper for that CLI.
+- **Host restrictions:** If `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` appears, the helper started. Ask the host administrator to check namespace permissions and security audit logs. Keep the sandbox policy enabled. Run `bash tests/test_mcp_live_smoke.sh` to verify read and write enforcement.
 - **Linux `bwrap` sandbox preservation:** All MCP `CODEX_HOME` directories live under `$ICODEX_HOMES_DIR/_mcp/` (never `/tmp`, which breaks Linux `bwrap` with `bwrap: execvp codex-linux-sandbox: No such file or directory`).
 
 ## Tools (v1)

@@ -26,6 +26,10 @@ setup_case() {
   local stage="$tmp/stage"; mkdir -p "$stage"
   printf '#!/bin/sh\necho codex-fixture 0.0.0\n' > "$stage/codex"; chmod +x "$stage/codex"
   printf '#!/bin/sh\necho host-fixture 0.0.0\n' > "$stage/codex-code-mode-host-x86_64-unknown-linux-musl"; chmod +x "$stage/codex-code-mode-host-x86_64-unknown-linux-musl"
+  printf '#!/bin/sh\necho bwrap-fixture\n' > "$stage/bwrap-x86_64-unknown-linux-musl"
+  BWRAP_TAR="$tmp/bwrap.tar.gz"
+  tar -czf "$BWRAP_TAR" -C "$stage" bwrap-x86_64-unknown-linux-musl
+  BWRAP_SHA="$(_sha256 < "$BWRAP_TAR")"
   FIXTURE_TAR="$tmp/fixture.tar.gz"
   tar -czf "$FIXTURE_TAR" -C "$stage" codex codex-code-mode-host-x86_64-unknown-linux-musl
   FIXTURE_SHA="$(_sha256 < "$FIXTURE_TAR")"
@@ -33,6 +37,16 @@ setup_case() {
 }
 
 source "$ROOT/lib/binary/install.sh"
+
+_download_fixture() {
+  DL_CALLS=$((DL_CALLS+1))
+  echo "$1" >> "$tmp/urls"
+  if [[ "$1" == */bwrap-* ]]; then
+    cp "$BWRAP_TAR" "$2"
+  else
+    cp "$FIXTURE_TAR" "$2"
+  fi
+}
 
 # _curl_proxy_args emits "--proxy <url>" only when a proxy is set and not disabled
 unset ICODEX_DISABLE_PROXY
@@ -112,6 +126,31 @@ assert_exit "missing host is restored" 0 test -x "$ICODEX_HOME_DIR/bin/codex-cod
 assert_eq "repair downloads CLI and host" "$((before + 2))" "$DL_CALLS"
 rm -rf "$tmp"
 
+# A pinned Linux installation can repair the helper without replacing Codex.
+setup_case
+_download() { _download_fixture "$@"; }
+lockfile_write "$ICODEX_LOCKFILE" "rust-v0.180.0" "$(detect_asset)" "$FIXTURE_SHA" "$BWRAP_SHA"
+helper="$ICODEX_SHARED_DIR/bin/codex-resources/bwrap"
+assert_exit "pinned Linux install" 0 install_ensure
+assert_exit "bundled bwrap installed" 0 test -x "$helper"
+assert_contains "same release helper" "$(cat "$tmp/urls")" "rust-v0.180.0/bwrap-x86_64-unknown-linux-musl.tar.gz"
+: > "$tmp/urls"
+chmod -x "$helper"
+assert_exit "repair non-executable bwrap" 0 install_ensure
+assert_exit "helper executable after repair" 0 test -x "$helper"
+assert_exit "repaired install reusable" 0 install_ensure
+assert_eq "only one repair download" 1 "$(wc -l < "$tmp/urls")"
+rm -f "$helper"
+lockfile_write "$ICODEX_LOCKFILE" "rust-v0.180.0" "$(detect_asset)" "$FIXTURE_SHA" "bad"
+assert_exit "reject wrong bwrap checksum" 1 install_ensure
+assert_exit "rejected helper not installed" 1 test -e "$helper"
+_download() { return 1; }
+assert_exit "repair reports unavailable archive" 1 install_ensure
+assert_exit "CLI retained on repair failure" 0 test -x "$ICODEX_BIN"
+mkdir "$helper"
+assert_exit "directory is not an executable helper" 1 install_ensure
+rm -rf "$tmp"
+
 # --- Case C: sha mismatch stops install (tamper guard) ---
 setup_case
 _download() { DL_CALLS=$((DL_CALLS+1)); cp "$FIXTURE_TAR" "$2"; }
@@ -122,19 +161,40 @@ rm -rf "$tmp"
 
 # --- Case D: --update resolves latest, installs, and rewrites the lockfile pin ---
 setup_case
-_download() { DL_CALLS=$((DL_CALLS+1)); cp "$FIXTURE_TAR" "$2"; }
+_download() { _download_fixture "$@"; }
 _resolve_latest() { echo "rust-v1.2.3"; }
 assert_exit "update installs" 0 install_ensure --update
 assert_exit "update binary present" 0 test -x "$ICODEX_BIN"
 assert_eq "update stamp" "rust-v1.2.3" "$(cat "$ICODEX_STAMP")"
 assert_eq "update lockfile version" "rust-v1.2.3" "$(lockfile_get "$ICODEX_LOCKFILE" version)"
 assert_eq "update lockfile sha" "$FIXTURE_SHA" "$(lockfile_get "$ICODEX_LOCKFILE" sha256)"
+assert_eq "update pins Linux helper" "$BWRAP_SHA" "$(lockfile_get "$ICODEX_LOCKFILE" bwrap_sha256)"
+assert_exit "update installs helper" 0 test -x "$ICODEX_SHARED_DIR/bin/codex-resources/bwrap"
 assert_eq "update lockfile asset" "codex-x86_64-unknown-linux-musl.tar.gz" "$(lockfile_get "$ICODEX_LOCKFILE" asset)"
+rm -rf "$tmp"
+
+setup_case
+ICODEX_UNAME_S=Darwin
+assert_exit "Darwin update" 0 install_ensure --update
+assert_eq "Darwin skips bwrap" 2 "$DL_CALLS"
+assert_eq "Darwin omits bwrap checksum" "" "$(lockfile_get "$ICODEX_LOCKFILE" bwrap_sha256)"
+ICODEX_UNAME_S=Linux
+rm -rf "$tmp"
+
+# A failed CLI update must not pair the old CLI with a new helper.
+setup_case
+mkdir -p "$ICODEX_SHARED_DIR/bin/codex-resources"
+helper="$ICODEX_SHARED_DIR/bin/codex-resources/bwrap"
+echo previous > "$helper"
+_extract_codex() { return 1; }
+assert_exit "CLI failure aborts update" 1 install_ensure --update
+assert_eq "failed update keeps previous helper" previous "$(cat "$helper")"
+source "$ROOT/lib/binary/install.sh"
 rm -rf "$tmp"
 
 # --- Case D2: --update accepts a new sha instead of comparing against the old pin ---
 setup_case
-_download() { DL_CALLS=$((DL_CALLS+1)); cp "$FIXTURE_TAR" "$2"; }
+_download() { _download_fixture "$@"; }
 _resolve_latest() { echo "rust-v1.2.3"; }
 lockfile_write "$ICODEX_LOCKFILE" "rust-v0.9.0" "codex-x86_64-unknown-linux-musl.tar.gz" "old_sha"
 assert_exit "update ignores old sha pin" 0 install_ensure --update
@@ -143,7 +203,7 @@ rm -rf "$tmp"
 
 # --- Case D3: --update prints visible progress stages ---
 setup_case
-_download() { DL_CALLS=$((DL_CALLS+1)); cp "$FIXTURE_TAR" "$2"; }
+_download() { _download_fixture "$@"; }
 _resolve_latest() { echo "rust-v1.2.3"; }
 out="$(install_ensure --update 2>&1)"
 assert_contains "update logs resolve" "$out" "resolving latest codex release"

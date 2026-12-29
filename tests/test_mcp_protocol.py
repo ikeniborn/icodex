@@ -91,6 +91,33 @@ class TestSchemaAndStdlibInvariants(unittest.TestCase):
 
 
 class TestStdioBootstrapAndPurity(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux sandbox only")
+    def test_managed_bwrap_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bundled = bin_dir / "codex-resources" / "bwrap"
+            bundled.parent.mkdir(parents=True)
+            (bin_dir / "codex").touch(mode=0o755)
+
+            def startup() -> str:
+                result = subprocess.run(
+                    [sys.executable, str(MCP_DIR / "server.py")],
+                    env=dict(os.environ, PATH=td, ICODEX_SHARED_DIR=td),
+                    input="", capture_output=True, text=True, timeout=10, check=True,
+                )
+                self.assertEqual(result.stdout, "")
+                return result.stderr
+
+            self.assertIn("bwrap missing", startup())
+            bundled.touch(mode=0o644)
+            self.assertIn("--install", startup())
+            bundled.chmod(0o755)
+            self.assertNotIn("bwrap missing", startup())
+            bundled.unlink()
+            (root / "bwrap").touch(mode=0o755)
+            self.assertNotIn("bwrap missing", startup())
+
     def test_bash_wrapper_stdio_purity_and_pipelined_eof(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_bin = Path(td) / "fake-codex"
