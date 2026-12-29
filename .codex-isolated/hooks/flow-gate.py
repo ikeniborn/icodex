@@ -26,6 +26,11 @@ def main(event):
         path.unlink(missing_ok=True)
         # Free-form text can be a question. Leave it to the parent.
         words = event.get("prompt", "").split()
+        # Strip optional `--auto` / `--manual` mode flag on entry stages `00` and `01`.
+        mode_flag = ""
+        if len(words) >= 2 and words[0] in ("$flow-00-research", "$flow-01-task") and words[1] in ("--auto", "--manual"):
+            mode_flag = words[1]
+            words = [words[0], *words[2:]]
         if len(words) > 2:
             return 0
         if len(words) == 2 and words[1] != event.get("topic"):
@@ -34,7 +39,10 @@ def main(event):
         if cwd and words and words[0].startswith("$") and words[0][1:] in STAGES:
             root.mkdir(mode=0o700, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as stream:
-                json.dump(dict(cwd=cwd, topic=topic, stage=words[0][1:]), stream)
+                payload = dict(cwd=cwd, topic=topic, stage=words[0][1:])
+                if mode_flag:
+                    payload["mode"] = mode_flag.lstrip("-")
+                json.dump(payload, stream)
             os.replace(stream.name, path)
         return 0
 

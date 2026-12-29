@@ -93,6 +93,18 @@ class FlowGate(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("flow-00-research", result.stderr)
 
+    def test_stage_00_and_01_with_auto_flag(self):
+        self.send(prompt="$flow-00-research --auto billing-fix")
+        self.send(tool_input={"skill": "flow-00-research"})
+        result = subprocess.run(
+            [sys.executable, ".codex-isolated/hooks/flow-gate.py"],
+            input=json.dumps(dict(session_id="one", cwd="/project", hook_event_name="PreToolUse",
+                                  tool_name="Skill", tool_input={"skill": "flow-02-review"})),
+            text=True, capture_output=True,
+            env=dict(os.environ, CODEX_HOME=str(self.home)))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("flow-00-research", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

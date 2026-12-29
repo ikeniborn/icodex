@@ -16,7 +16,7 @@ export ICODEX_ROOT
 for m in core/logging core/init core/validation command/args command/router search/search \
          binary/detect binary/lockfile binary/install binary/sandbox \
          config/isolated config/permissions config/sandbox config/env config/ca_trust proxy/proxy proxy/stunnel symlink/symlink \
-         plugin/superpowers plugin/loen caveman/caveman idd/idd iwiki/iwiki profile/wiring profile/profile \
+         plugin/superpowers plugin/loen caveman/caveman idd/idd iwiki/iwiki profile/wiring profile/profile flow_auto/flow_auto \
          pii-proxy/detect pii-proxy/install pii-proxy/status \
          telemetry/telemetry telemetry/otel telemetry/langfuse launcher/launch; do
   # shellcheck source=/dev/null
@@ -116,6 +116,10 @@ main() {
   telemetry_setup "$ICODEX_HOME_DIR/config.toml" || exit 1
   if [[ "$ICODEX_CMD" == "profile-run-task" || "$ICODEX_CMD" == "profile-orchestrate" ]]; then
     run_profile_dispatch
+    return $?
+  fi
+  if [[ "$ICODEX_CMD" == "flow-auto" ]]; then
+    run_flow_auto_dispatch
     return $?
   fi
   local -a launch_args=()

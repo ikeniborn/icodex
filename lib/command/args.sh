@@ -10,6 +10,7 @@ ICODEX_PROFILE_TOPIC=""
 ICODEX_PROFILE_TASK=""
 ICODEX_ROUTER_PRESET=""
 ICODEX_MCP_ARGS=()
+ICODEX_FLOW_AUTO_ARGS=()
 
 parse_args() {
   while (( $# )); do
@@ -45,6 +46,11 @@ parse_args() {
         ICODEX_CMD="mcp-server"
         shift
         ICODEX_MCP_ARGS=("$@")
+        break ;;
+      --flow-auto)
+        ICODEX_CMD="flow-auto"
+        shift
+        ICODEX_FLOW_AUTO_ARGS=("$@")
         break ;;
       --full-access) ICODEX_FULL_ACCESS=1; shift ;;
       --clear)    ICODEX_CMD="clear";   shift ;;
@@ -86,6 +92,11 @@ icodex flags:
                   Start local MCP server for harness/CLI access to icodex
                   (stdio by default; supports --transport http, --max-sandbox,
                   --default-context, --allowed-root; run --mcp-server --help)
+  --flow-auto [flow-auto-flags...]
+                  Run Delivery Flow `--auto` orchestrator (pauses after 00-research
+                  for plan approval, then executes 01->02->03->DEV audit->fix loop
+                  with hard stop before 04-prod; supports --run, --approve, --resume,
+                  --status, --abort; run --flow-auto --help)
   --full-access   Escalate sandbox to danger-full-access for this run (prints a warning)
   --clear         Remove the saved config file (.codex_config)
   --update        Update codex binary to latest, re-pin lockfile
