@@ -450,7 +450,7 @@ def _sanitize_findings(raw_findings: Any) -> list[dict[str, Any]]:
             summary = _clean_text(item.get("summary") or item.get("title") or "", f"blocking_findings[{idx}].summary", required=True, max_len=500)
             module = _clean_text(item.get("module") or item.get("area") or "", f"blocking_findings[{idx}].module", max_len=160)
             evidence = _clean_text(item.get("evidence") or "", f"blocking_findings[{idx}].evidence", max_len=600)
-            t_raw = str(item.get("target_topic") or "").strip().lower()
+            t_raw = str(item.get("target_topic") or item.get("task_topic") or "").strip().lower()
             ok_t, norm_t = validate_topic(t_raw) if t_raw else (False, "")
             fobj = {
                 "id": _clean_text(item.get("id") or "", f"blocking_findings[{idx}].id", max_len=40),
@@ -476,7 +476,7 @@ def _make_fix_topic(base_topic: str, existing_topics: set[str], seq: int) -> str
     ok, stem = validate_topic(base_topic)
     stem = stem if ok else "dev-audit"
     for n in range(max(1, seq), max(1, seq) + 50):
-        suffix = f"-fix-{n}"
+        suffix = f"-{n}" if stem.endswith("-fix") else f"-fix-{n}"
         cand = f"{stem[:64 - len(suffix)].rstrip('-')}{suffix}"
         ok_c, norm_c = validate_topic(cand)
         if ok_c and norm_c not in existing_topics:
@@ -878,17 +878,23 @@ def advance_run(
                 _atomic_write_json_0600(run_path, run)
             return res
 
-        # 2. Budgets
+        # 2. Budgets (never block an already-passed final stage 05 or intentional stage 00 approval pause)
+        is_clean_terminal_05 = (stage == "05" and gate_low in DEV_AUDIT_PASSED_GATES and not findings)
+        is_clean_00_pause = (
+            stage == "00"
+            and gate_low == "research ready"
+            and bool(limits.get("pause_after_research", True))
+        )
         now_ts = now_ts_override if now_ts_override is not None else time.time()
         started_ts = float(counters.get("started_at_ts") or now_ts)
         max_wall = int(limits.get("max_wall_seconds") or DEFAULT_MAX_WALL_SECONDS)
-        if (now_ts - started_ts) >= max_wall:
+        if not is_clean_terminal_05 and not is_clean_00_pause and (now_ts - started_ts) >= max_wall:
             res = _escalate(run, code="wall_clock_budget_exceeded", reason=f"Elapsed {int(now_ts - started_ts)}s >= {max_wall}s", stage=stage, task_topic=cur_topic, findings=findings, t_key=t_key, t_stage_key=t_stage_key)
             if not dry_run:
                 _atomic_write_json_0600(run_path, run)
             return res
         max_tok = int(limits.get("max_total_tokens") or DEFAULT_MAX_TOTAL_TOKENS)
-        if int(counters.get("cumulative_tokens") or 0) >= max_tok:
+        if not is_clean_terminal_05 and not is_clean_00_pause and int(counters.get("cumulative_tokens") or 0) >= max_tok:
             res = _escalate(run, code="token_budget_exceeded", reason=f"Tokens {counters['cumulative_tokens']} >= {max_tok}", stage=stage, task_topic=cur_topic, findings=findings, t_key=t_key, t_stage_key=t_stage_key)
             if not dry_run:
                 _atomic_write_json_0600(run_path, run)
@@ -1025,11 +1031,11 @@ def advance_run(
             for k, v in (("branch", branch), ("worktree", worktree), ("mr_id", mr_id), ("commit_sha", commit_sha)):
                 if v:
                     cur_task[k] = v
-            if gate_low == "review ready":
+            if gate_low == "review ready" and not findings:
                 run["current_stage"] = "02"
                 run["tasks"] = tasks
                 return _commit_transition("advance_to_review_02", "02", cur_task["topic"], "Авто")
-            if gate_low == "review not ready":
+            if gate_low == "review not ready" or findings:
                 eff = findings or [{"severity": "high", "module": cur_task["topic"], "summary": summary_note or "Review Not Ready", "fingerprint": normalize_bug_fingerprint({"module": cur_task["topic"], "summary": summary_note or "review-not-ready"})}]
                 esc = _check_fix_breakers(cur_task, eff)
                 if esc is not None:
@@ -1216,15 +1222,14 @@ def approve_or_resume_run(
     extend_tokens: int = 0,
     reset_repeat_bugs: bool = False,
     dry_run: bool = False,
+    approve_only: bool = False,
 ) -> dict[str, Any]:
     resolved_id = (run_id or "").strip()
     if not resolved_id:
-        resumable = [
-            r for r in list_runs(state_dir)
-            if r.get("status") in ("awaiting_research_approval", "escalated", "running")
-        ]
+        allowed_st = ("awaiting_research_approval",) if approve_only else ("awaiting_research_approval", "escalated", "running")
+        resumable = [r for r in list_runs(state_dir) if r.get("status") in allowed_st]
         if not resumable:
-            return {"ok": False, "error": "no_resumable_run_found"}
+            return {"ok": False, "error": "no_awaiting_approval_run_found" if approve_only else "no_resumable_run_found"}
         resolved_id = str(resumable[0]["run_id"])
     try:
         run_path, lock_path = resolve_run_paths(state_dir, resolved_id)
@@ -1239,6 +1244,21 @@ def approve_or_resume_run(
         st = str(run.get("status") or "")
         if st in TERMINAL_RUN_STATUSES:
             return {"ok": False, "error": f"cannot_resume_terminal_run:{st}", "run_id": resolved_id}
+        if approve_only and st != "awaiting_research_approval":
+            hist = run.get("history") or []
+            if hist and hist[-1].get("action") == "approve_research_and_launch_01":
+                last_h = hist[-1]
+                return {
+                    "ok": True,
+                    "reused": True,
+                    "run_id": run["run_id"],
+                    "action": "approve_research_and_launch_01",
+                    "status": st,
+                    "title": run.get("title", ""),
+                    "resumed_stage": last_h.get("next_stage", "01"),
+                    "resumed_topic": last_h.get("next_topic", ""),
+                }
+            return {"ok": False, "error": f"run_not_awaiting_research_approval:{st}", "run_id": resolved_id}
         limits = run.setdefault("limits", {})
         counters = run.setdefault("counters", {})
         prev_esc = run.get("escalation")
@@ -1759,8 +1779,9 @@ def main() -> int:
                 extend_tokens=args.extend_tokens,
                 reset_repeat_bugs=args.reset_repeat_bugs,
                 dry_run=args.dry_run,
+                approve_only=bool(args.approve),
             )
-            if res.get("ok") and not args.dry_run and not args.controller_only and args.binary:
+            if res.get("ok") and not res.get("reused") and not args.dry_run and not args.controller_only and args.binary:
                 res = execute_run(
                     state_dir=state_dir,
                     run_id=res["run_id"],

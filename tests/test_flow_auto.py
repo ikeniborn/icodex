@@ -292,6 +292,28 @@ class TestIcodexFlowAuto(unittest.TestCase):
         self.assertEqual(p_st.returncode, 0, p_st.stderr)
         self.assertGreaterEqual(json.loads(p_st.stdout)["count"], 4)
 
+        # 8. Final-audit regressions: double --approve idempotency, stage-01 fail-closed findings, terminal-05 budget exemption, task_topic alias & _make_fix_topic
+        self.assertEqual(ap._make_fix_topic("checkout-fix", {"checkout-fix"}, 2), "checkout-fix-2")
+        st_ap = ap.start_run(state_dir=self.state_dir, target_root=self.root, topic="approve-idemp", entry_stage="00", contour="DEV-only", max_total_tokens=100_000)
+        ap.advance_run(state_dir=self.state_dir, run_id=st_ap["run_id"], stage_result={"stage": "00", "gate": "Research Ready", "tasks": ["approve-idemp"], "summary": "ok"})
+        a_ok1 = ap.approve_or_resume_run(state_dir=self.state_dir, run_id=st_ap["run_id"], approve_only=True)
+        a_ok2 = ap.approve_or_resume_run(state_dir=self.state_dir, run_id=st_ap["run_id"], approve_only=True)
+        self.assertTrue(a_ok1["ok"] and a_ok2["ok"] and a_ok2["reused"])
+        # Stage 01 Review Ready with blocking_findings fails closed
+        s01_fc = ap.advance_run(state_dir=self.state_dir, run_id=st_ap["run_id"], stage_result={"stage": "01", "gate": "Review Ready", "blocking_findings": [{"severity": "high", "task_topic": "approve-idemp", "summary": "Leak"}], "summary": "bad"})
+        self.assertEqual(s01_fc["action"], "retry_task_01")
+        # Late --approve after already moving on fails closed
+        late_app = ap.approve_or_resume_run(state_dir=self.state_dir, run_id=st_ap["run_id"], approve_only=True)
+        self.assertFalse(late_app["ok"])
+        self.assertIn("run_not_awaiting_research_approval", late_app["error"])
+        # Terminal stage 05 DEV Audit Passed succeeds even over token budget
+        ap.advance_run(state_dir=self.state_dir, run_id=st_ap["run_id"], stage_result={"stage": "01", "gate": "Review Ready", "summary": "ok"})
+        ap.advance_run(state_dir=self.state_dir, run_id=st_ap["run_id"], stage_result={"stage": "02", "gate": "DEV Ready", "summary": "ok"})
+        ap.advance_run(state_dir=self.state_dir, run_id=st_ap["run_id"], stage_result={"stage": "03", "gate": "DEV Task Accepted", "summary": "ok"})
+        fin_over = ap.advance_run(state_dir=self.state_dir, run_id=st_ap["run_id"], stage_result={"stage": "05", "gate": "DEV Audit Passed", "tokens_used": 250_000, "summary": "passed"})
+        self.assertEqual(fin_over["action"], "closed_dev")
+        self.assertEqual(fin_over["status"], "closed_dev")
+
 
 if __name__ == "__main__":
     unittest.main()
