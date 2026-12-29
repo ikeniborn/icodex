@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "mcp": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "cd ~/Documents && exec ~/.local/bin/icodex \"$@\"",
+        "icodex",
+        "--mcp-server",
+        "--max-sandbox",
+        "workspace-write",
+        "--default-timeout",
+        "60",
+        "--allowed-root",
+        "~/Documents"
+      ],
+      "env": {
+        "ICODEX_MCP_MAX_WAIT_TIMEOUT": "150",
+        "ICODEX_MCP_HEARTBEAT_INTERVAL": "10"
+      },
+      "timeoutSeconds": 180
+    }
+  }
+}

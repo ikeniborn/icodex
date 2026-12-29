@@ -10,6 +10,8 @@
 - **FD-3 stdout isolation:** The Bash entrypoint (`icodex.sh` + `icodex-mcp/mcp.sh`) moves original stdout to FD 3 (`exec 3>&1 1>&2`) before bootstrap so zero non-JSON bytes can ever corrupt MCP stdio.
 - **Directory layout:** The MCP server implementation lives flat in `icodex-mcp/` (`mcp.sh`, `server.py`, and pure-stdlib modules `app_server_client.py`, `homes.py`, `jobs.py`, `protocol.py`, `security.py`, `toml_lite.py`, `tools.py`, `transport_http.py`, `transport_stdio.py`, `version.py`).
 - **Per-instance helper isolation:** PII proxy and Langfuse helper PID/log/state files live in a private per-server-instance temp dir cleaned up on exit, preventing multi-harness collisions.
+- **Linux sandbox dependency:** With the managed CLI, MCP warns on stderr if neither `bwrap` on PATH nor an executable `.codex-isolated/bin/codex-resources/bwrap` is present. For an existing installation, run `./icodex.sh --install` and restart MCP. The installer checks the helper archive against `bwrap_sha256` from the Linux lockfile. Legacy pins without that field retain their previous behavior. With `--codex-bin`, provide a compatible system or bundled helper for that CLI.
+- **Host restrictions:** If `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` appears, the helper started. Ask the host administrator to check namespace permissions and security audit logs. Keep the sandbox policy enabled. For confirmed Ubuntu 24.04 AppArmor denials, see the [optional scoped helper, live checks and rollback](apparmor.md).
 - **Linux `bwrap` sandbox preservation:** All MCP `CODEX_HOME` directories live under `$ICODEX_HOMES_DIR/_mcp/` (never `/tmp`, which breaks Linux `bwrap` with `bwrap: execvp codex-linux-sandbox: No such file or directory`).
 
 ## Tools (v1)
@@ -57,17 +59,35 @@ When `icodex_run`, `icodex_review`, `icodex_run_task`, or `icodex_orchestrate` r
 
 ## Harness Configuration Examples
 
+### Existing Antigravity plugin
+
+Use [the portable configuration](../icodex-mcp/mcp_config.json) for the existing `icodex` plugin.
+The server key stays `mcp`. Keep its tool rules and register only one instance.
+The template uses the default installation link in `~/.local/bin` and requires `~/Documents`.
+The shell resolves the home directory and sets the working directory.
+The server expands the allowed root. No user name, editor installation path or PATH snapshot is needed.
+
+1. Install the updated wrapper on each host. Check the installer output for Linux sandbox diagnostics.
+2. If the host requires a dedicated profile, follow the [administrator procedure](apparmor.md).
+3. After the updated wrapper is active, replace the existing plugin's `mcp_config.json` entry with the template.
+   Preserve any custom timeouts and narrower allowed roots. Remove the old server-specific PATH.
+4. Validate the plugin and reconnect it. Test the intended workspace.
+   The protected profile permits project writes only within the administrator-selected directory.
+
+For managed CLI and MCP launches, the wrapper selects a verified local helper on restricted hosts.
+Otherwise Codex selects an available system or bundled helper. An explicit `--codex-bin` retains its own environment.
+
 ### Stdio (Claude Code / Cursor / Codex / Gemini CLI)
 
 ```json
 {
   "mcpServers": {
     "icodex": {
-      "command": "/home/<user>/.local/bin/icodex",
+      "command": "icodex",
       "args": [
         "--mcp-server",
         "--max-sandbox", "workspace-write",
-        "--allowed-root", "/home/<user>/Documents"
+        "--allowed-root", "~/Documents"
       ]
     }
   }

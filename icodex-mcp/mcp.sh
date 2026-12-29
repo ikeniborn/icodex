@@ -86,6 +86,7 @@ run_mcp_server() {
     if [[ ! -x "$ICODEX_BIN" ]]; then
       install_ensure || rc=$?
     fi
+    sandbox_select_helper
   fi
 
   ICODEX_USE_PII_PROXY_RESOLVED=false

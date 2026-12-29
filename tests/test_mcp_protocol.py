@@ -91,6 +91,60 @@ class TestSchemaAndStdlibInvariants(unittest.TestCase):
 
 
 class TestStdioBootstrapAndPurity(unittest.TestCase):
+    def test_portable_plugin_preserves_server_and_workspace(self) -> None:
+        servers = json.loads((MCP_DIR / "mcp_config.json").read_text())["mcpServers"]
+        self.assertEqual(list(servers), ["mcp"])
+        entry = servers["mcp"]
+        self.assertNotIn("PATH", entry["env"])
+        with tempfile.TemporaryDirectory(prefix="portable home ") as td:
+            home = Path(td).resolve()
+            documents = home / "Documents"
+            documents.mkdir()
+            link = home / ".local/bin/icodex"
+            link.parent.mkdir(parents=True)
+            link.write_text('#!/bin/sh\n[ "$PWD" = "$HOME/Documents" ] || exit 7\n'
+                            'exec "$WRAPPER" --no-proxy "$@" --codex-bin /bin/true\n')
+            link.chmod(0o755)
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "icodex_status", "arguments": {}}}
+            env = dict(os.environ, **entry["env"])
+            env.update(HOME=str(home), ICODEX_USE_PII_PROXY="false", ICODEX_CA_FIX="off",
+                       ICODEX_MCP_ALLOWED_ROOTS="", WRAPPER=str(REPO_ROOT / "icodex.sh"))
+            proc = subprocess.run(
+                [entry["command"], *entry["args"]], cwd=home, env=env, check=True,
+                input=json.dumps(request) + "\n", capture_output=True, text=True, timeout=15,
+            )
+            status = json.loads(proc.stdout)["result"]["structuredContent"]
+            self.assertEqual(status["policy"]["allowed_roots"], [str(documents)])
+            self.assertEqual(status["policy"]["max_sandbox"], "workspace-write")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux sandbox only")
+    def test_managed_bwrap_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bundled = bin_dir / "codex-resources" / "bwrap"
+            bundled.parent.mkdir(parents=True)
+            (bin_dir / "codex").touch(mode=0o755)
+
+            def startup() -> str:
+                result = subprocess.run(
+                    [sys.executable, str(MCP_DIR / "server.py")],
+                    env=dict(os.environ, PATH=td, ICODEX_SHARED_DIR=td),
+                    input="", capture_output=True, text=True, timeout=10, check=True,
+                )
+                self.assertEqual(result.stdout, "")
+                return result.stderr
+
+            self.assertIn("bwrap missing", startup())
+            bundled.touch(mode=0o644)
+            self.assertIn("--install", startup())
+            bundled.chmod(0o755)
+            self.assertNotIn("bwrap missing", startup())
+            bundled.unlink()
+            (root / "bwrap").touch(mode=0o755)
+            self.assertNotIn("bwrap missing", startup())
+
     def test_bash_wrapper_stdio_purity_and_pipelined_eof(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_bin = Path(td) / "fake-codex"

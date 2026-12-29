@@ -1,5 +1,10 @@
 {
   "version": "rust-v0.180.0",
   "asset": "codex-x86_64-unknown-linux-musl.tar.gz",
-  "sha256": "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008"
+  "sha256": "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008",
+  "bwrap_sha256": "505798bc98cc19272b7b6cac10d298d16ca21f642514cb6fbfbdfd0f18b9e5a8",
+  "sha256_aarch64_unknown_linux_musl": "4ed8e88d543f90fb5d695303f739f3ec50a515cf1d8cf04f6c24e3d5c9b7409c",
+  "bwrap_sha256_aarch64_unknown_linux_musl": "0073979f7e22ab2bb449634f522b5391c0be719f88d0948cdc6c14c309f0230c",
+  "sha256_x86_64_apple_darwin": "5254d568880ea6a8d255db68bd43d8e31e92a99e8b48514e23c5f3229a8beb9b",
+  "sha256_aarch64_apple_darwin": "831d567bcae971710c6f8ea876dc25c386d25b1f4c9149fad421e506ab5ade8a"
 }

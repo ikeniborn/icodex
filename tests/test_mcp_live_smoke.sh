@@ -20,16 +20,27 @@ if [[ ! -x "$CODEX_BIN" ]]; then
 fi
 
 if [[ ! -x "$CODEX_BIN" ]]; then
+  if [[ "${1:-}" == --apparmor ]]; then
+    echo "Missing Codex binary for AppArmor verification" >&2
+    exit 1
+  fi
   echo "SKIP [live smoke]: codex binary not installed at $CODEX_BIN"
   finish
   exit 0
 fi
 
-# Create target workspace outside /tmp? Target workspace CAN be anywhere; CODEX_HOME lives under $ROOT/.codex-homes/_mcp/
-WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
+# Keep the sibling probe outside the MCP workspace but inside the profile's write area.
+if [[ "${1:-}" == --apparmor ]]; then
+  scratch="$(mktemp -d "${2:?missing workspace}/.icodex-test.XXXXXXXX")" || exit 1
+  WORKDIR="$scratch/work"
+else
+  scratch="$(mktemp -d)" || exit 1
+  WORKDIR="$scratch"
+fi
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$WORKDIR" || exit 1
 
-OUTPUT="$(python3 - "$ROOT" "$CODEX_BIN" "$WORKDIR" <<'PY'
+OUTPUT="$(python3 - "$ROOT" "$CODEX_BIN" "$WORKDIR" "${1:-}" <<'PY'
 import json
 import os
 import subprocess
@@ -37,7 +48,7 @@ import sys
 import time
 from pathlib import Path
 
-root, codex_bin, workdir = sys.argv[1], sys.argv[2], sys.argv[3]
+root, codex_bin, workdir, mode = sys.argv[1:]
 env = dict(os.environ)
 env["ICODEX_CA_FIX"] = "off"
 env["ICODEX_USE_PII_PROXY"] = "false"
@@ -47,8 +58,7 @@ proc = subprocess.Popen(
         os.path.join(root, "icodex.sh"),
         "--no-proxy",
         "--mcp-server",
-        "--codex-bin",
-        codex_bin,
+        *([] if mode == "--apparmor" else ["--codex-bin", codex_bin]),
         "--allowed-root",
         workdir,
     ],
@@ -87,6 +97,31 @@ r_ww_write = rpc(5, "tools/call", {"name": "icodex_exec_command", "arguments": {
 r_ceiling = rpc(6, "tools/call", {"name": "icodex_exec_command", "arguments": {"command": ["true"], "cwd": workdir, "sandbox": "danger-full-access"}})
 r_threads = rpc(7, "tools/call", {"name": "icodex_threads", "arguments": {"action": "list", "cwd": workdir, "limit": 5}})
 r_status = rpc(8, "tools/call", {"name": "icodex_status", "arguments": {}})
+
+if mode == "--apparmor":
+    def probe(req_id, policy, command):
+        args = {"cwd": workdir, "command": command, "sandbox": policy,
+                "context_profile": "minimal", "network_access": False}
+        response = rpc(req_id, "tools/call", {"name": "icodex_exec_command", "arguments": args})
+        return response["result"]["structuredContent"]
+
+    for req_id, policy in enumerate(("read-only", "workspace-write"), start=9):
+        state = probe(req_id, policy, ["sh", "-c",
+            "cat /proc/self/attr/current; echo; cat /proc/self/status; echo NET; cat /proc/net/dev"])
+        process, _, network = state["stdout"].partition("\nNET\n")
+        lines = process.splitlines()
+        status = dict(line.split(":", 1) for line in lines if ":" in line)
+        if (state["exit_code"] or state["context_profile"] != "minimal"
+                or not lines or lines[0] != "icodex-bwrap//&unprivileged_userns (enforce)"
+                or int(status["CapEff"], 16) != 0 or int(status["NoNewPrivs"]) != 1
+                or int(status["Seccomp"]) != 2
+                or [line.split(":")[0].strip() for line in network.splitlines()[2:]] != ["lo"]):
+            raise RuntimeError(f"unexpected {policy} isolation: {lines[:1]} {state['stderr'][:200]}")
+    outside = probe(11, "workspace-write", ["sh", "-c", "echo blocked > ../outside"])
+    if (outside["exit_code"] == 0 or "Read-only file system" not in outside["stderr"]
+            or (Path(workdir).parent / "outside").exists()):
+        raise RuntimeError("workspace-write did not enforce a read-only sibling")
+    print("PASS [AppArmor stacking, privileges, seccomp, network and sibling isolation]", file=sys.stderr)
 
 pooled = r_status["result"]["structuredContent"]["pooled_app_servers"]
 pooled_pids = [p["pid"] for p in pooled if p.get("pid")]
@@ -128,7 +163,7 @@ summary = {
 }
 print(json.dumps(summary))
 PY
-)"
+)" || exit 1
 
 assert_contains "live smoke JSON produced" "$OUTPUT" '"protocol": "2025-03-26"'
 assert_contains "server clean exit 0" "$OUTPUT" '"rc": 0'
