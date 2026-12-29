@@ -153,7 +153,17 @@ icodex keeps Codex state in two layers:
 Anything after the first non-flag argument (or after `--`) is passed straight to `codex`.
 On `--install`/`--update` the `icodex` symlink is created in `ICODEX_LINK_DIR`. `--install`
 and `--update` fetch Codex and its Code Mode host. On Linux the installer also fetches
-the matching `bwrap` archive and checks the pinned `bwrap_sha256` on install.
+the matching `bwrap` archive and verifies its pinned checksum. The committed release
+includes platform-specific checksums for Linux and macOS on x86_64 and ARM64.
+A local update to a new release pins the current target only. If a different target lacks
+a matching pin, installation stops before download. Use `--update` on that host to pin
+its current release or supply reviewed target checksums for the same release.
+
+On restricted Linux hosts, installation checks sandbox startup without changing system policy.
+See [AppArmor setup](docs/apparmor.md) for administrator-approved installation.
+The [portable Antigravity entry](icodex-mcp/mcp_config.json) keeps the existing MCP
+server name and uses the default home-relative installation. See [migration steps](docs/mcp-server.md#existing-antigravity-plugin).
+
 Run `--install` to repair a missing or non-executable pinned helper without downloading
 an already installed CLI and host. `--update` checks the latest release first.
 A complete installation at the pinned latest version requires no archive downloads.

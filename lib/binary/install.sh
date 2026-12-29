@@ -176,7 +176,9 @@ _extract_release_binary() { # <tarball> <archive-name-pattern> <name> <destinati
 }
 
 _extract_codex() {
-  _extract_release_binary "$1" codex codex "$ICODEX_BIN" 'codex-*-unknown-*'
+  local asset
+  asset="$(detect_asset)" || return 1
+  _extract_release_binary "$1" codex codex "$ICODEX_BIN" "${asset%.tar.gz}"
 }
 
 _extract_code_mode_host() {
@@ -211,9 +213,15 @@ install_ensure() {
   asset="$(detect_asset)" || return 1
   host_asset="$(detect_code_mode_host_asset)" || return 1
   host_bin="$ICODEX_SHARED_DIR/bin/codex-code-mode-host"
-  local want_version want_sha
+  local want_version want_sha pinned_asset suffix=""
+  pinned_asset="$(lockfile_get "$ICODEX_LOCKFILE" asset 2>/dev/null || true)"
+  if [[ -n "$pinned_asset" && "$pinned_asset" != "$asset" ]]; then
+    suffix="${asset#codex-}"
+    suffix="${suffix%.tar.gz}"
+    suffix="_${suffix//-/_}"
+  fi
   want_version="$(lockfile_get "$ICODEX_LOCKFILE" version 2>/dev/null || true)"
-  want_sha="$(lockfile_get "$ICODEX_LOCKFILE" sha256 2>/dev/null || true)"
+  want_sha="$(lockfile_get "$ICODEX_LOCKFILE" "sha256$suffix" 2>/dev/null || true)"
 
   local bwrap_sha="" helper="$ICODEX_SHARED_DIR/bin/codex-resources/bwrap"
   if [[ "$asset" == *-linux-musl.tar.gz ]]; then
@@ -221,7 +229,7 @@ install_ensure() {
       log_error "expected an executable file at $helper, found a directory"
       return 1
     fi
-    bwrap_sha="$(lockfile_get "$ICODEX_LOCKFILE" bwrap_sha256 2>/dev/null || true)"
+    bwrap_sha="$(lockfile_get "$ICODEX_LOCKFILE" "bwrap_sha256$suffix" 2>/dev/null || true)"
   fi
 
   local tag="$want_version"
@@ -231,8 +239,18 @@ install_ensure() {
   fi
   [[ -n "$tag" ]] || { log_error "no codex version pinned and latest unresolved"; return 1; }
 
+  # Never reuse the primary platform's checksum for a different archive.
+  local missing_pin=0
+  if [[ -n "$suffix" && ( -z "$want_sha" || ( "$asset" == *-linux-musl.tar.gz && -z "$bwrap_sha" ) ) ]]; then
+    missing_pin=1
+    if (( ! update )); then
+      log_error "missing release checksum for $asset. Run --update to pin this platform."
+      return 1
+    fi
+  fi
+
   # Repair a pinned helper independently, including on an unchanged --update.
-  if [[ -x "$ICODEX_BIN" && -x "$host_bin" && -f "$ICODEX_STAMP" &&
+  if (( ! missing_pin )) && [[ -x "$ICODEX_BIN" && -x "$host_bin" && -f "$ICODEX_STAMP" &&
         "$tag" == "$want_version" && "$(cat "$ICODEX_STAMP")" == "$tag" ]]; then
     if [[ -n "$bwrap_sha" && ! -x "$helper" ]]; then
       _install_bwrap "$tag" "$asset" "$bwrap_sha" "$helper" >/dev/null || return 1

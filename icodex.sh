@@ -14,7 +14,7 @@ unset _src _dir
 export ICODEX_ROOT
 
 for m in core/logging core/init core/validation command/args command/router search/search \
-         binary/detect binary/lockfile binary/install \
+         binary/detect binary/lockfile binary/install binary/sandbox \
          config/isolated config/permissions config/sandbox config/env config/ca_trust proxy/proxy proxy/stunnel symlink/symlink \
          plugin/superpowers plugin/loen caveman/caveman idd/idd iwiki/iwiki profile/wiring profile/profile \
          pii-proxy/detect pii-proxy/install pii-proxy/status \
@@ -78,8 +78,8 @@ main() {
   fi
 
   case "$ICODEX_CMD" in
-    install) setup_shared_dirs; install_ensure          || exit 1; ensure_uv_dependency || exit 1; ensure_cli_tools || exit 1; install_symlink; ensure_path_entry; exit 0 ;;
-    update)  setup_shared_dirs; install_ensure --update || exit 1; ensure_uv_dependency || exit 1; ensure_cli_tools || exit 1; update_pii_nlp_models || exit 1; install_symlink; ensure_path_entry; exit 0 ;;
+    install) setup_shared_dirs; install_ensure          || exit 1; ensure_uv_dependency || exit 1; ensure_cli_tools || exit 1; install_symlink; ensure_path_entry; sandbox_install_check; exit 0 ;;
+    update)  setup_shared_dirs; install_ensure --update || exit 1; ensure_uv_dependency || exit 1; ensure_cli_tools || exit 1; update_pii_nlp_models || exit 1; install_symlink; ensure_path_entry; sandbox_install_check; exit 0 ;;
     install-pii-proxy)
       setup_shared_dirs
       validate_pii_config || exit 1
@@ -105,6 +105,7 @@ main() {
   install_ensure || exit 1
   ensure_uv_dependency || exit 1
   ensure_cli_tools || exit 1
+  sandbox_select_helper
   ICODEX_USE_PII_PROXY_RESOLVED=false
   if [[ "${ICODEX_USE_PII_PROXY:-false}" == "true" || "$ICODEX_USE_PII_PROXY_FLAG" == "1" ]]; then
     ICODEX_USE_PII_PROXY_RESOLVED=true

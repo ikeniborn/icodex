@@ -5,8 +5,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 repo="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dir=/opt/icodex-bwrap
 policy=/etc/apparmor.d/icodex-bwrap
-# SHA-256 of the extracted static rust-v0.180.0 x86_64 Linux helper.
-digest=91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74
+source "$repo/lib/binary/sandbox.sh"
 die() { echo "icodex AppArmor: $*" >&2; exit 1; }
 
 profile() {
@@ -45,14 +44,8 @@ EOF
 }
 
 verify() {
-  local gid
-  gid="$(id -g)"
-  [[ "$(stat -c %u:%g:%a "$dir")" == "0:$gid:710" &&
-     "$(stat -c %u:%g:%a "$dir/bwrap")" == "0:$gid:550" &&
-     -f "$dir/bwrap" && -x "$dir/bwrap" && ! -e "$dir/disconnected" &&
-     ! -L "$dir/disconnected" ]] || die "unexpected helper ownership, mode or reserved path"
-  echo "$digest  $dir/bwrap" | sha256sum -c -
-  PATH="$dir:$PATH" timeout 90 bash "$repo/tests/test_mcp_live_smoke.sh" --apparmor "$workspace"
+  _sandbox_helper_trusted || die "unexpected helper ownership, mode, digest or reserved path"
+  timeout 90 bash "$repo/tests/test_mcp_live_smoke.sh" --apparmor "$workspace"
 }
 
 # Withdraw access before unloading. Never detach a profile from a running job.
@@ -115,14 +108,23 @@ user="$(id -un)"
   die "expected a private primary group"
 [[ "$(cat /sys/kernel/security/apparmor/features/domain/disconnected.path)" == yes ]] || die "missing disconnected path support"
 [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]] || die "expected restricted user namespaces"
-sudo -n grep -Fxq 'unprivileged_userns (enforce)' /sys/kernel/security/apparmor/profiles || die "missing Ubuntu enforcement profile"
 helper="$repo/.codex-isolated/bin/codex-resources/bwrap"
 [[ -x "$helper" && -f "$helper" ]] || die "run icodex --install first"
+ICODEX_BIN="$repo/.codex-isolated/bin/codex"
+ICODEX_HOMES_DIR="$repo/.codex-homes"
+rc=0
+sandbox_probe || rc=$?
+case "$rc" in
+  0) echo "Codex sandbox works without a new host profile."; exit 0 ;;
+  1) ;;
+  *) die "sandbox failure does not match the AppArmor loopback denial" ;;
+esac
+sudo -n grep -Fxq 'unprivileged_userns (enforce)' /sys/kernel/security/apparmor/profiles || die "missing Ubuntu enforcement profile"
 sudo -n mkdir -m 700 "$dir"
 trap 'withdraw || die "cleanup incomplete; inspect $dir"' EXIT
 trap 'exit 130' INT TERM HUP
 sudo -n tee "$dir/bwrap" < "$helper" >/dev/null
-echo "$digest  $dir/bwrap" | sudo -n sha256sum -c -
+echo "$ICODEX_BWRAP_DIGEST  $dir/bwrap" | sudo -n sha256sum -c -
 profile | sudo -n tee "$dir/profile" >/dev/null
 sudo -n chmod 600 "$dir/profile"
 sudo -n chgrp "$gid" "$dir" "$dir/bwrap"

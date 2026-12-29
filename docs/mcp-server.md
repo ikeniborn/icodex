@@ -59,17 +59,35 @@ When `icodex_run`, `icodex_review`, `icodex_run_task`, or `icodex_orchestrate` r
 
 ## Harness Configuration Examples
 
+### Existing Antigravity plugin
+
+Use [the portable configuration](../icodex-mcp/mcp_config.json) for the existing `icodex` plugin.
+The server key stays `mcp`. Keep its tool rules and register only one instance.
+The template uses the default installation link in `~/.local/bin` and requires `~/Documents`.
+The shell resolves the home directory and sets the working directory.
+The server expands the allowed root. No user name, editor installation path or PATH snapshot is needed.
+
+1. Install the updated wrapper on each host. Check the installer output for Linux sandbox diagnostics.
+2. If the host requires a dedicated profile, follow the [administrator procedure](apparmor.md).
+3. After the updated wrapper is active, replace the existing plugin's `mcp_config.json` entry with the template.
+   Preserve any custom timeouts and narrower allowed roots. Remove the old server-specific PATH.
+4. Validate the plugin and reconnect it. Test the intended workspace.
+   The protected profile permits project writes only within the administrator-selected directory.
+
+For managed CLI and MCP launches, the wrapper selects a verified local helper on restricted hosts.
+Otherwise Codex selects an available system or bundled helper. An explicit `--codex-bin` retains its own environment.
+
 ### Stdio (Claude Code / Cursor / Codex / Gemini CLI)
 
 ```json
 {
   "mcpServers": {
     "icodex": {
-      "command": "/home/<user>/.local/bin/icodex",
+      "command": "icodex",
       "args": [
         "--mcp-server",
         "--max-sandbox", "workspace-write",
-        "--allowed-root", "/home/<user>/Documents"
+        "--allowed-root", "~/Documents"
       ]
     }
   }

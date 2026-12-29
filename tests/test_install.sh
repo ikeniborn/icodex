@@ -310,4 +310,49 @@ assert_exit "flat codex binary installed" 0 test -x "$ICODEX_BIN"
 assert_exit "flat host binary installed" 0 test -x "$ICODEX_HOME_DIR/bin/codex-code-mode-host"
 rm -rf "$tmp"
 
+# A flat lockfile can pin one release for multiple supported targets.
+setup_case
+_download() { _download_fixture "$@"; }
+ICODEX_UNAME_S=Darwin
+ICODEX_UNAME_M=arm64
+cp "$tmp/stage/codex" "$tmp/stage/codex-aarch64-apple-darwin"
+tar -czf "$FIXTURE_TAR" -C "$tmp/stage" codex-aarch64-apple-darwin codex-code-mode-host-x86_64-unknown-linux-musl
+FIXTURE_SHA="$(_sha256 < "$FIXTURE_TAR")"
+cat > "$ICODEX_LOCKFILE" <<PINS
+{
+  "version": "rust-v0.180.0",
+  "asset": "codex-x86_64-unknown-linux-musl.tar.gz",
+  "sha256": "wrong_platform",
+  "sha256_aarch64_apple_darwin": "$FIXTURE_SHA"
+}
+PINS
+assert_exit "Darwin uses its own digest and flat filename" 0 install_ensure
+assert_exit "Darwin CLI installed" 0 test -x "$ICODEX_BIN"
+rm -rf "$tmp"
+
+setup_case
+ICODEX_UNAME_S=Linux
+cp "$tmp/stage/bwrap-x86_64-unknown-linux-musl" "$tmp/stage/bwrap-aarch64-unknown-linux-musl"
+tar -czf "$BWRAP_TAR" -C "$tmp/stage" bwrap-aarch64-unknown-linux-musl
+BWRAP_SHA="$(_sha256 < "$BWRAP_TAR")"
+cat > "$ICODEX_LOCKFILE" <<PINS
+{
+  "version": "rust-v0.180.0",
+  "asset": "codex-x86_64-unknown-linux-musl.tar.gz",
+  "sha256": "wrong_platform",
+  "bwrap_sha256": "wrong_helper",
+  "sha256_aarch64_unknown_linux_musl": "$FIXTURE_SHA",
+  "bwrap_sha256_aarch64_unknown_linux_musl": "$BWRAP_SHA"
+}
+PINS
+assert_exit "Linux ARM selects both matching pins" 0 install_ensure
+assert_exit "Linux ARM helper installed" 0 test -x "$ICODEX_SHARED_DIR/bin/codex-resources/bwrap"
+rm -rf "$tmp"
+
+setup_case
+lockfile_write "$ICODEX_LOCKFILE" "rust-v0.180.0" "codex-x86_64-unknown-linux-musl.tar.gz" "$FIXTURE_SHA"
+assert_exit "missing foreign pin fails closed" 1 install_ensure
+assert_eq "no download on missing platform pin" 0 "$DL_CALLS"
+rm -rf "$tmp"
+
 finish

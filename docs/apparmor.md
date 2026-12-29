@@ -4,6 +4,12 @@ Use this optional setup only on a reviewed Ubuntu 24.04 x86_64 host.
 It targets Codex 0.180.0 with the pinned static Linux helper.
 It covers one MCP account and one project directory per host.
 
+On Linux hosts with the AppArmor user namespace restriction, the ordinary installer
+checks the sandbox in a temporary Codex home. It runs a local no-op command.
+If the probe reports a loopback denial, the installer prints a diagnostic.
+It never loads policy or requests sudo. On other hosts, Codex keeps its native sandbox selection.
+The Linux ARM64 helper is bundled by the installer, but the reviewed AppArmor profile is x86_64 only.
+
 Use the ordinary installer first. A missing helper and a blocked helper require different repairs.
 Consider this profile when the helper fails to configure loopback and the kernel reports AppArmor capability denials under `unprivileged_userns`.
 
@@ -53,8 +59,11 @@ scripts/icodex-apparmor.sh render "$PWD"
 ```
 
 3. Stop active sandbox jobs. Refresh sudo authorization if required.
-   Run the temporary trial. It reserves the installation directory, loads the profile,
-   runs the real MCP smoke test and removes the temporary installation on exit.
+   Run the temporary trial. The administrator script first repeats the sandbox probe.
+   If that probe passes, the script exits without installing anything.
+   Failures other than the recognized loopback denial stop the operation.
+   On a matching denial, the trial loads the profile, runs the real MCP smoke test
+   and removes the temporary installation on exit.
 
 ```bash
 sudo -v
@@ -72,12 +81,13 @@ sudo -v
 scripts/icodex-apparmor.sh install "$PWD"
 ```
 
-2. Prepend the helper directory to PATH only for the intended MCP server.
-   Preserve the existing server arguments and allowed roots.
-   Restart the client connection after changing its launch configuration.
+2. Restart the client connection. The managed launcher checks the protected directory,
+   group, permissions, reserved path and helper digest before selecting it.
+   The selection affects only the launcher process and its children.
+   Keep the existing server arguments and allowed roots. For a direct smoke launch, use the following command.
 
 ```bash
-PATH="/opt/icodex-bwrap:$PATH" ./icodex.sh --mcp-server --allowed-root "$PWD"
+./icodex.sh --mcp-server --allowed-root "$PWD"
 ```
 
 3. After installation or reboot, run the check as the MCP account.
@@ -89,7 +99,7 @@ scripts/icodex-apparmor.sh verify "$PWD"
 
 ## Rollback and upgrades
 
-1. Stop the affected MCP server and its jobs. Remove the PATH prefix from its launch configuration.
+1. Stop the affected MCP server and its jobs. Remove any legacy client PATH override.
 2. Remove only the managed installation.
 
 ```bash
