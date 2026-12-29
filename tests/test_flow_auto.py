@@ -222,7 +222,33 @@ class TestIcodexFlowAuto(unittest.TestCase):
         res_tok = ap.approve_or_resume_run(state_dir=self.state_dir, run_id=rid)
         self.assertTrue(res_tok["ok"])
         after_tok = json.loads(rp.read_text(encoding="utf-8"))
-        self.assertGreater(after_tok["limits"]["max_total_tokens"], after_tok["counters"]["cumulative_tokens"])
+        self.assertGreaterEqual(
+            after_tok["limits"]["max_total_tokens"],
+            after_tok["counters"]["cumulative_tokens"] + ap.DEFAULT_RESUME_TOKEN_HEADROOM,
+        )
+        self.assertEqual(ap.DEFAULT_MAX_TOTAL_TOKENS, 5_000_000)
+        self.assertEqual(ap.DEFAULT_RESUME_TOKEN_HEADROOM, 2_500_000)
+        self.assertEqual(ap.TOKEN_BUDGET_PRESETS, {"economy": 3_000_000, "standard": 5_000_000, "extended": 10_000_000})
+        self.assertEqual(ap.FIX_CYCLES_PRESETS, {"strict": (1, 2), "standard": (3, 6), "extended": (5, 10)})
+
+        # 4b. Interactive limit selector (presets, defaults, custom values)
+        import io
+        buf = io.StringIO()
+        answers = iter(["3", "2"])
+        self.assertEqual(
+            ap.prompt_start_limits(need_budget=True, need_cycles=True, input_fn=lambda _p="": next(answers), out_stream=buf),
+            (10_000_000, 1, 2),
+        )
+        answers_def = iter(["", ""])
+        self.assertEqual(
+            ap.prompt_start_limits(need_budget=True, need_cycles=True, input_fn=lambda _p="": next(answers_def), out_stream=buf),
+            (5_000_000, 3, 6),
+        )
+        answers_custom = iter(["7500000", "2/5"])
+        self.assertEqual(
+            ap.prompt_start_limits(need_budget=True, need_cycles=True, input_fn=lambda _p="": next(answers_custom), out_stream=buf),
+            (7_500_000, 2, 5),
+        )
 
         # 5. Fail-closed parallel audit aggregation
         agg_fail = ap.aggregate_audit_results([{"angle": "health_and_logs", "status": "failed", "blocking_findings": [], "backlog_items": [], "deferred_checks": [], "summary": "Crash"}])
@@ -240,11 +266,31 @@ class TestIcodexFlowAuto(unittest.TestCase):
         self.assertEqual(ab["status"], "aborted")
         self.assertFalse(ap.approve_or_resume_run(state_dir=self.state_dir, run_id=st_w["run_id"])["ok"])
 
-        # 7. CLI subprocess smoke
+        # 7. CLI subprocess smoke (presets + explicit override precedence)
         env = dict(os.environ, ICODEX_FLOW_AUTO_DIR=str(self.state_dir))
+        p_preset = subprocess.run(
+            [sys.executable, "-B", str(FLOW_AUTO_DIR / "autopilot.py"), "--start", "--target-root", str(self.root), "--topic", "cli-preset-check", "--entry-stage", "01", "--budget-preset", "extended", "--cycles-preset", "strict"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(p_preset.returncode, 0, p_preset.stderr)
+        preset_run = json.loads(Path(json.loads(p_preset.stdout)["run_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(preset_run["limits"]["max_total_tokens"], 10_000_000)
+        self.assertEqual(preset_run["limits"]["max_task_fix_rounds"], 1)
+        self.assertEqual(preset_run["limits"]["max_total_fix_rounds"], 2)
+
+        p_ov = subprocess.run(
+            [sys.executable, "-B", str(FLOW_AUTO_DIR / "autopilot.py"), "--start", "--target-root", str(self.root), "--topic", "cli-ov-check", "--entry-stage", "01", "--budget-preset", "economy", "--max-total-tokens", "7500000", "--cycles-preset", "strict", "--max-total-rounds", "9"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
+        ov_run = json.loads(Path(json.loads(p_ov.stdout)["run_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(ov_run["limits"]["max_total_tokens"], 7_500_000)
+        self.assertEqual(ov_run["limits"]["max_task_fix_rounds"], 1)
+        self.assertEqual(ov_run["limits"]["max_total_fix_rounds"], 9)
+
         p_st = subprocess.run([sys.executable, "-B", str(FLOW_AUTO_DIR / "autopilot.py"), "--status", "--all", "--target-root", str(self.root)], capture_output=True, text=True, env=env, check=False)
         self.assertEqual(p_st.returncode, 0, p_st.stderr)
-        self.assertGreaterEqual(json.loads(p_st.stdout)["count"], 2)
+        self.assertGreaterEqual(json.loads(p_st.stdout)["count"], 4)
 
 
 if __name__ == "__main__":

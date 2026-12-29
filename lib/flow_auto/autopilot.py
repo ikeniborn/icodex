@@ -54,7 +54,20 @@ DEFAULT_MAX_TASK_FIX_ROUNDS = 3
 DEFAULT_MAX_TOTAL_FIX_ROUNDS = 6
 DEFAULT_MAX_REPEAT_BUG_COUNT = 2
 DEFAULT_MAX_WALL_SECONDS = 14_400
-DEFAULT_MAX_TOTAL_TOKENS = 2_500_000
+DEFAULT_MAX_TOTAL_TOKENS = 5_000_000
+DEFAULT_RESUME_TOKEN_HEADROOM = 2_500_000
+
+# Data-backed presets (167 completed Delivery Flow DEV-cycle topics: mean 2.56M, Full p95 5.01M, max 8.91M)
+TOKEN_BUDGET_PRESETS: dict[str, int] = {
+    "economy": 3_000_000,
+    "standard": 5_000_000,
+    "extended": 10_000_000,
+}
+FIX_CYCLES_PRESETS: dict[str, tuple[int, int]] = {
+    "strict": (1, 2),
+    "standard": (3, 6),
+    "extended": (5, 10),
+}
 
 VALID_ENTRY_STAGES = frozenset({"00", "01"})
 VALID_BLOCKING_SEVERITIES = frozenset({"critical", "high"})
@@ -1236,7 +1249,7 @@ def approve_or_resume_run(
         if extend_tokens > 0:
             limits["max_total_tokens"] = int(limits.get("max_total_tokens") or DEFAULT_MAX_TOTAL_TOKENS) + extend_tokens
         elif isinstance(prev_esc, dict) and prev_esc.get("code") == "token_budget_exceeded":
-            limits["max_total_tokens"] = max(int(limits.get("max_total_tokens") or DEFAULT_MAX_TOTAL_TOKENS), int(counters.get("cumulative_tokens") or 0)) + 1_000_000
+            limits["max_total_tokens"] = max(int(limits.get("max_total_tokens") or DEFAULT_MAX_TOTAL_TOKENS), int(counters.get("cumulative_tokens") or 0)) + DEFAULT_RESUME_TOKEN_HEADROOM
         if reset_repeat_bugs:
             counters["bug_fingerprints"] = {}
         counters["started_at_ts"] = time.time()
@@ -1542,6 +1555,77 @@ def execute_run(
     return {"ok": False, "error": "max_orchestration_steps_exceeded", "run_id": run_id, "last": last_res}
 
 
+def prompt_start_limits(
+    *,
+    need_budget: bool,
+    need_cycles: bool,
+    input_fn: Callable[[str], str] = input,
+    out_stream: Any = None,
+) -> tuple[int, int, int]:
+    """Interactive TTY selector for token budget (3 options) and fix cycles (3 options)."""
+    stream = out_stream if out_stream is not None else sys.stderr
+    max_tokens = DEFAULT_MAX_TOTAL_TOKENS
+    task_rounds = DEFAULT_MAX_TASK_FIX_ROUNDS
+    total_rounds = DEFAULT_MAX_TOTAL_FIX_ROUNDS
+
+    if need_budget:
+        stream.write(
+            "\n[AUTO] Выберите бюджет токенов (по истории DEV-циклов: среднее ~2.56M, Full p95 ~5.01M):\n"
+            "  1. Стандартный — 5 000 000 токенов (по умолчанию, покрывает ~96% Full-задач)\n"
+            "  2. Экономный   — 3 000 000 токенов (для небольших Lite-правок)\n"
+            "  3. Расширенный — 10 000 000 токенов (многозадачный план или 2-3 цикла фиксов)\n"
+            "  (или введите своё число токенов, Enter = 1): "
+        )
+        stream.flush()
+        try:
+            ans = (input_fn("") or "").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans in ("", "1", "standard"):
+            max_tokens = TOKEN_BUDGET_PRESETS["standard"]
+        elif ans in ("2", "economy"):
+            max_tokens = TOKEN_BUDGET_PRESETS["economy"]
+        elif ans in ("3", "extended"):
+            max_tokens = TOKEN_BUDGET_PRESETS["extended"]
+        else:
+            digits = re.sub(r"[\s_,]+", "", ans)
+            if digits.isdigit():
+                max_tokens = _positive_int(int(digits), DEFAULT_MAX_TOTAL_TOKENS, min_val=50_000, max_val=50_000_000)
+
+    if need_cycles:
+        stream.write(
+            "\n[AUTO] Сколько циклов исправлений допускается до остановки:\n"
+            "  1. Стандартный — до 3 на задачу / 6 всего (по умолчанию)\n"
+            "  2. Строгий     — до 1 на задачу / 2 всего\n"
+            "  3. Расширенный — до 5 на задачу / 10 всего\n"
+            "  (или введите '<на_задачу>/<всего>', например '2/4', Enter = 1): "
+        )
+        stream.flush()
+        try:
+            ans_c = (input_fn("") or "").strip().lower()
+        except EOFError:
+            ans_c = ""
+        if ans_c in ("", "1", "standard"):
+            task_rounds, total_rounds = FIX_CYCLES_PRESETS["standard"]
+        elif ans_c in ("2", "strict"):
+            task_rounds, total_rounds = FIX_CYCLES_PRESETS["strict"]
+        elif ans_c in ("3", "extended"):
+            task_rounds, total_rounds = FIX_CYCLES_PRESETS["extended"]
+        elif "/" in ans_c:
+            parts = [p.strip() for p in ans_c.split("/", 1)]
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                task_rounds = _positive_int(int(parts[0]), DEFAULT_MAX_TASK_FIX_ROUNDS, min_val=1, max_val=20)
+                total_rounds = _positive_int(int(parts[1]), DEFAULT_MAX_TOTAL_FIX_ROUNDS, min_val=1, max_val=50)
+                if total_rounds < task_rounds:
+                    total_rounds = task_rounds
+        elif ans_c.isdigit():
+            val = _positive_int(int(ans_c), DEFAULT_MAX_TASK_FIX_ROUNDS, min_val=1, max_val=20)
+            task_rounds = val
+            total_rounds = min(50, max(val, val * 2))
+
+    return max_tokens, task_rounds, total_rounds
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="icodex Delivery Flow `--auto` orchestrator & state machine.")
     parser.add_argument("--target-root", default=".", help="Project root directory.")
@@ -1567,11 +1651,14 @@ def main() -> int:
     parser.add_argument("--mode", default="Full")
     parser.add_argument("--problem", default="")
     parser.add_argument("--business-goal", default="")
-    parser.add_argument("--max-task-rounds", type=int, default=DEFAULT_MAX_TASK_FIX_ROUNDS)
-    parser.add_argument("--max-total-rounds", type=int, default=DEFAULT_MAX_TOTAL_FIX_ROUNDS)
+    parser.add_argument("--budget-preset", choices=tuple(TOKEN_BUDGET_PRESETS.keys()), default="", help="Token budget preset: economy (3M), standard (5M), extended (10M).")
+    parser.add_argument("--cycles-preset", choices=tuple(FIX_CYCLES_PRESETS.keys()), default="", help="Fix-loop cycles preset: strict (1/2), standard (3/6), extended (5/10).")
+    parser.add_argument("--max-task-rounds", type=int, default=None)
+    parser.add_argument("--max-total-rounds", type=int, default=None)
     parser.add_argument("--max-repeat-bug", type=int, default=DEFAULT_MAX_REPEAT_BUG_COUNT)
     parser.add_argument("--max-wall-seconds", type=int, default=DEFAULT_MAX_WALL_SECONDS)
-    parser.add_argument("--max-total-tokens", type=int, default=DEFAULT_MAX_TOTAL_TOKENS)
+    parser.add_argument("--max-total-tokens", type=int, default=None)
+    parser.add_argument("--non-interactive", action="store_true", help="Disable interactive TTY prompts for budget/cycle selection.")
     parser.add_argument("--no-parallel-audit", action="store_true")
     parser.add_argument("--no-pause-after-00", action="store_true")
     parser.add_argument("--result-file", default="")
@@ -1591,6 +1678,36 @@ def main() -> int:
 
     try:
         if args.start or args.run:
+            has_budget_opt = (args.max_total_tokens is not None) or bool(args.budget_preset)
+            has_cycles_opt = (args.max_task_rounds is not None) or (args.max_total_rounds is not None) or bool(args.cycles_preset)
+            preset_task_r, preset_total_r = FIX_CYCLES_PRESETS.get(
+                args.cycles_preset, (DEFAULT_MAX_TASK_FIX_ROUNDS, DEFAULT_MAX_TOTAL_FIX_ROUNDS)
+            )
+            eff_task_rounds = args.max_task_rounds if args.max_task_rounds is not None else preset_task_r
+            eff_total_rounds = args.max_total_rounds if args.max_total_rounds is not None else preset_total_r
+            eff_max_tokens = (
+                args.max_total_tokens
+                if args.max_total_tokens is not None
+                else TOKEN_BUDGET_PRESETS.get(args.budget_preset, DEFAULT_MAX_TOTAL_TOKENS)
+            )
+            if (
+                args.run
+                and not args.controller_only
+                and not args.non_interactive
+                and (not has_budget_opt or not has_cycles_opt)
+                and sys.stdin.isatty()
+                and sys.stderr.isatty()
+            ):
+                p_tok, p_tr, p_tot = prompt_start_limits(
+                    need_budget=(not has_budget_opt),
+                    need_cycles=(not has_cycles_opt),
+                )
+                if not has_budget_opt:
+                    eff_max_tokens = p_tok
+                if not has_cycles_opt:
+                    eff_task_rounds = p_tr
+                    eff_total_rounds = p_tot
+
             res = start_run(
                 state_dir=state_dir,
                 target_root=target_root,
@@ -1600,11 +1717,11 @@ def main() -> int:
                 mode=args.mode,
                 problem_statement=args.problem,
                 business_goal=args.business_goal,
-                max_task_fix_rounds=args.max_task_rounds,
-                max_total_fix_rounds=args.max_total_rounds,
+                max_task_fix_rounds=eff_task_rounds,
+                max_total_fix_rounds=eff_total_rounds,
                 max_repeat_bug_count=args.max_repeat_bug,
                 max_wall_seconds=args.max_wall_seconds,
-                max_total_tokens=args.max_total_tokens,
+                max_total_tokens=eff_max_tokens,
                 enable_parallel_audit=(not args.no_parallel_audit),
                 pause_after_research=(not args.no_pause_after_00),
             )
