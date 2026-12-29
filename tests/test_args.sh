@@ -79,4 +79,11 @@ assert_eq "mcp-server args captured" "--transport http --port 9000 --max-sandbox
 assert_eq "mcp-server leaves passthrough empty" "" "${ICODEX_PASSTHROUGH[*]}"
 assert_contains "help documents mcp-server" "$(print_help)" "--mcp-server"
 
+reset; ICODEX_FLOW_AUTO_ARGS=()
+parse_args --flow-auto --status --all
+assert_eq "flow-auto cmd" "flow-auto" "$ICODEX_CMD"
+assert_eq "flow-auto args captured" "--status --all" "${ICODEX_FLOW_AUTO_ARGS[*]}"
+assert_eq "flow-auto leaves passthrough empty" "" "${ICODEX_PASSTHROUGH[*]}"
+assert_contains "help documents flow-auto" "$(print_help)" "--flow-auto"
+
 finish

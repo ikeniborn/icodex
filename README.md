@@ -21,8 +21,9 @@ Each stage stops after its result. Request the next stage explicitly when its pr
 
 | Request | Purpose |
 |---|---|
-| `$flow-00-research` | Optional read-only problem research (Atlas): cyclic verification of a sufficient useful set of hypotheses and task formulation strictly for `$flow-01-task`. |
-| `$flow-01-task` | Choose `Lite`/`Full`, run `dev↔master` preflight, implement and prepare an open review. |
+| `$flow-00-research` | Optional read-only problem research (Atlas): cyclic verification of a sufficient useful set of hypotheses and task formulation strictly for `$flow-01-task` (asks manual vs `--auto` if no mode flag is given; `--auto` pauses after `00` for plan approval). |
+| `$flow-01-task` | Choose `Lite`/`Full`, run `dev↔master` preflight, implement and prepare an open review (asks manual vs `--auto` on direct start if no mode flag is given). |
+| `icodex --flow-auto` | Optional autonomous Delivery Flow orchestrator via App Server (`--run`, `--approve`, `--resume`, `--status`, `--abort`): `[AUTO] ` prefix, mandatory pause after `00-research`, multi-task `01→02→03` + parallel read-only Pre-Prod DEV audit (`05`) + fix loop with circuit breakers and hard stop before `$flow-04-prod`. |
 | `$flow-02-review` | Review the exact revision and verify fixes before DEV merge. |
 | `$flow-03-dev` | Merge, deploy and accept on DEV, prepare PROD runbook (or auto-close `DEV-only`). |
 | `$flow-04-prod` | Release to PROD (`direct`/`backport`), verify safely and auto-close (or set `Audit Pending`). |
